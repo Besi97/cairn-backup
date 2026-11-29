@@ -314,7 +314,10 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	if command.Timeout <= 0 {
 		return result, errors.New("invalid command timeout")
 	}
-	childCtx, cancel := context.WithTimeout(ctx, command.Timeout)
+	// The parent can expire during cleanup with the same DeadlineExceeded error.
+	// The child's first cancellation cause preserves which deadline fired first.
+	timeoutCause := errors.New("command timeout")
+	childCtx, cancel := context.WithTimeoutCause(ctx, command.Timeout, timeoutCause)
 	defer cancel()
 	cmd := exec.Command(command.Program, command.Args...)
 	cmd.Dir = command.Dir
@@ -337,12 +340,12 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	if errors.Is(err, borg.ErrProcessGroupNotStopped) {
 		cleanupErr = fmt.Errorf("command process group did not stop: %w", borg.ErrProcessGroupNotStopped)
 	}
+	if errors.Is(err, context.DeadlineExceeded) && context.Cause(childCtx) == timeoutCause {
+		return result, errors.Join(errors.New("command timed out"), cleanupErr, outputErr)
+	}
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		result.Outcome = borg.Interrupted
 		return result, errors.Join(ctx.Err(), cleanupErr, outputErr)
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return result, errors.Join(errors.New("command timed out"), cleanupErr, outputErr)
 	}
 	if outputErr != nil {
 		return result, errors.Join(errors.New("command output failed"), cleanupErr, outputErr)

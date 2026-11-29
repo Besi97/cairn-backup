@@ -130,6 +130,13 @@ func TestCommandHelper(t *testing.T) {
 				os.Exit(1)
 			case "wait":
 				time.Sleep(time.Minute)
+			case "deadline-cleanup":
+				signals := make(chan os.Signal, 1)
+				signal.Notify(signals, syscall.SIGTERM)
+				fmt.Fprintln(os.Stdout, "ready")
+				<-signals
+				fmt.Fprintln(os.Stdout, "cleanup")
+				os.Exit(0)
 			case "partial":
 				fmt.Fprint(os.Stdout, "partial")
 				time.Sleep(time.Minute)
@@ -396,4 +403,59 @@ type commandWriter chan string
 func (w commandWriter) Write(p []byte) (int, error) {
 	w <- string(p)
 	return len(p), nil
+}
+
+// controlledDeadline lets the test expire the parent at a process handshake.
+type controlledDeadline struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *controlledDeadline) Done() <-chan struct{} { return c.done }
+func (c *controlledDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+type expireOnOutput struct {
+	parent *controlledDeadline
+	text   string
+}
+
+func (w expireOnOutput) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.text)) {
+		close(w.parent.done)
+	}
+	return len(p), nil
+}
+
+func TestTaskTimeoutBeforeParentDeadlineDuringCleanup(t *testing.T) {
+	t.Setenv("CAIRN_COMMAND_HELPER", "1")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, taskType := range []string{"command", "shell"} {
+		for _, trigger := range []string{"ready", "cleanup"} {
+			t.Run(taskType+"/"+trigger, func(t *testing.T) {
+				parent := &controlledDeadline{Context: context.Background(), done: make(chan struct{})}
+				command := &Command{Program: binary, Args: []string{"-test.run=^TestCommandHelper$", "--", "deadline-cleanup"}, Timeout: time.Second}
+				if taskType == "shell" {
+					command.Program = "/bin/sh"
+					command.Args = []string{"-c", `exec "$1" -test.run=^TestCommandHelper$ -- deadline-cleanup`, "sh", binary}
+				}
+				result, err := runCommand(parent, borg.Runner{}, NewOutput(expireOnOutput{parent, trigger}, nil), taskType, command)
+				if parent.Err() != context.DeadlineExceeded || (trigger == "cleanup" &&
+					(result.Outcome != borg.Failure || err == nil || !strings.Contains(err.Error(), "command timed out") || errors.Is(err, context.DeadlineExceeded))) ||
+					(trigger == "ready" && (result.Outcome != borg.Interrupted || !errors.Is(err, context.DeadlineExceeded))) {
+					t.Fatalf("result=%+v err=%v parent=%v", result, err, parent.Err())
+				}
+			})
+		}
+	}
 }
