@@ -337,7 +337,7 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	if errors.Is(err, borg.ErrProcessGroupNotStopped) {
 		cleanupErr = fmt.Errorf("command process group did not stop: %w", borg.ErrProcessGroupNotStopped)
 	}
-	if ctx.Err() != nil {
+	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		result.Outcome = borg.Interrupted
 		return result, errors.Join(ctx.Err(), cleanupErr, outputErr)
 	}

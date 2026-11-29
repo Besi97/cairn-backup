@@ -164,6 +164,16 @@ func TestCommandHelper(t *testing.T) {
 				<-signals
 				_ = os.WriteFile(os.Args[i+2]+".stopped", []byte("stopped"), 0600)
 				os.Exit(0)
+			case "child-slow-term":
+				signals := make(chan os.Signal, 1)
+				signal.Notify(signals, syscall.SIGTERM)
+				if os.WriteFile(os.Args[i+2], []byte("ready"), 0600) != nil {
+					os.Exit(4)
+				}
+				<-signals
+				_ = os.WriteFile(os.Args[i+2]+".stopped", []byte("stopped"), 0600)
+				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
 			}
 		}
 	}
@@ -323,6 +333,52 @@ func TestCommandExecution(t *testing.T) {
 			}
 		case <-deadline.C:
 			t.Fatal("shell cancellation hung")
+		}
+	})
+	t.Run("shell exit survives cancellation during cleanup", func(t *testing.T) {
+		for _, code := range []int{0, 7} {
+			t.Run(fmt.Sprint(code), func(t *testing.T) {
+				ready := filepath.Join(t.TempDir(), "ready")
+				t.Setenv("CAIRN_HELPER_BINARY", binary)
+				t.Setenv("CAIRN_HELPER_READY", ready)
+				command := &Command{Program: "/bin/sh", Args: []string{"-c", fmt.Sprintf(
+					`"$CAIRN_HELPER_BINARY" -test.run=^TestCommandHelper$ -- child-slow-term "$CAIRN_HELPER_READY" & while [ ! -f "$CAIRN_HELPER_READY" ]; do sleep 0.01; done; exit %d`, code),
+				}, Timeout: 10 * time.Second}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				type runResult struct {
+					result borg.Result
+					err    error
+				}
+				done := make(chan runResult, 1)
+				go func() {
+					result, err := runCommand(ctx, borg.Runner{}, NewOutput(nil, nil), "test", command)
+					done <- runResult{result, err}
+				}()
+				deadline := time.NewTimer(5 * time.Second)
+				defer deadline.Stop()
+				tick := time.NewTicker(10 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					if _, err := os.Stat(ready + ".stopped"); err == nil {
+						break
+					}
+					select {
+					case <-tick.C:
+					case <-deadline.C:
+						cancel()
+						<-done
+						t.Fatal("cleanup did not start")
+					}
+				}
+				cancel()
+				got := <-done
+				if got.result.ExitCode != code || errors.Is(got.err, context.Canceled) ||
+					(code == 0 && (got.err != nil || got.result.Outcome != borg.Success)) ||
+					(code != 0 && (got.err == nil || got.result.Outcome != borg.Failure)) {
+					t.Fatalf("result=%+v err=%v", got.result, got.err)
+				}
+			})
 		}
 	})
 	t.Run("startup failure", func(t *testing.T) {
