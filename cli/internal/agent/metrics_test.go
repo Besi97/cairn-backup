@@ -20,6 +20,45 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
+// metricsClock only wakes the scheduler when the test changes time. Timer
+// creation also exposes when the scheduler has finished processing a wakeup.
+type metricsClock struct {
+	*testClock
+	wake  chan time.Time
+	armed chan struct{}
+}
+
+type metricsTimer struct{ wake <-chan time.Time }
+
+func (t metricsTimer) C() <-chan time.Time { return t.wake }
+func (metricsTimer) Stop()                 {}
+
+func (c *metricsClock) NewTimer(time.Duration) timer {
+	c.armed <- struct{}{}
+	return metricsTimer{wake: c.wake}
+}
+
+func (c *metricsClock) advance(now time.Time) {
+	c.set(now)
+	c.wake <- now
+}
+
+func (c *metricsClock) awaitTimer(t *testing.T) {
+	t.Helper()
+	select {
+	case <-c.armed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduler did not arm a timer")
+	}
+}
+
+func metricsAgentOutput(t *testing.T) *observedOutput {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	return &observedOutput{ctx: ctx, changed: make(chan struct{}, 1)}
+}
+
 func TestMetricsAgentLifecycle(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	selected := loadTestConfig(t, definition("scheduled", "* * * * *", "UTC")+definition("manual", "", ""))
@@ -56,8 +95,11 @@ func TestMetricsAgentLifecycle(t *testing.T) {
 		return workflow.Result{Outcome: borg.Failure}, nil
 	}
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- a.Run(ctx, io.Discard, io.Discard) }()
+	output := metricsAgentOutput(t)
+	go func() { done <- a.Run(ctx, io.Discard, output) }()
+	output.await(t, "agent: started")
 	client := &http.Client{Timeout: time.Second}
 	fetch := func() string {
 		resp, err := client.Get("http://" + address + "/metrics")
@@ -118,14 +160,25 @@ func TestMetricsRestartAndScheduledContention(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clock := &testClock{now: instant("2026-01-01T00:00:00Z")}
+	clock := &metricsClock{
+		testClock: &testClock{now: instant("2026-01-01T00:00:00Z")},
+		wake:      make(chan time.Time, 1),
+		armed:     make(chan struct{}, 4),
+	}
 	a.clock = clock
 	var calls atomic.Int32
+	firstRelease := make(chan struct{})
 	release := make(chan struct{})
 	a.execute = func(ctx context.Context, plan workflow.Plan) (workflow.Result, error) {
 		run := lifecycle.New(lifecycle.WithAdditionalObserver(ctx, store.Observe), lifecycle.Event{Workflow: plan.Name})
 		run.Emit(lifecycle.Event{Kind: lifecycle.RunStarted})
-		if calls.Add(1) == 2 {
+		switch calls.Add(1) {
+		case 1:
+			select {
+			case <-firstRelease:
+			case <-ctx.Done():
+			}
+		case 2:
 			select {
 			case <-release:
 			case <-ctx.Done():
@@ -161,8 +214,11 @@ func TestMetricsRestartAndScheduledContention(t *testing.T) {
 	}
 	start := func(agent *Agent) (context.CancelFunc, <-chan error) {
 		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
 		done := make(chan error, 1)
-		go func() { done <- agent.Run(ctx, io.Discard, io.Discard) }()
+		output := metricsAgentOutput(t)
+		go func() { done <- agent.Run(ctx, io.Discard, output) }()
+		output.await(t, "agent: started")
 		return cancel, done
 	}
 	cancel, done := start(a)
@@ -171,11 +227,19 @@ func TestMetricsRestartAndScheduledContention(t *testing.T) {
 	if strings.Contains(body, `cairn_workflow_last_success_timestamp_seconds{workflow="nightly"}`) {
 		t.Fatal("unknown success has a timestamp")
 	}
-	clock.set(instant("2026-01-01T00:01:00Z"))
-	wait(`cairn_workflow_events_total{workflow="nightly",outcome="success"} 1`)
-	clock.set(instant("2026-01-01T00:02:00Z"))
+	clock.awaitTimer(t)
+	clock.advance(instant("2026-01-01T00:01:00Z"))
 	wait(`cairn_workflow_in_flight{workflow="nightly"} 1`)
-	clock.set(instant("2026-01-01T00:03:00Z"))
+	clock.awaitTimer(t)
+	close(firstRelease)
+	wait(`cairn_workflow_events_total{workflow="nightly",outcome="success"} 1`)
+	// The next timer is armed only after the completed worker has cleared
+	// the scheduler's active flag and signaled the scheduling loop.
+	clock.awaitTimer(t)
+	clock.advance(instant("2026-01-01T00:02:00Z"))
+	wait(`cairn_workflow_in_flight{workflow="nightly"} 1`)
+	clock.awaitTimer(t)
+	clock.advance(instant("2026-01-01T00:03:00Z"))
 	body = wait(`cairn_workflow_busy_total{workflow="nightly"} 1`)
 	for _, want := range []string{
 		`cairn_workflow_events_total{workflow="nightly",outcome="skipped"} 1`,
@@ -273,13 +337,15 @@ func TestMetricsWorkflowLockContention(t *testing.T) {
 	a.clock = clock
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- a.Run(ctx, io.Discard, io.Discard) }()
+	output := metricsAgentOutput(t)
+	go func() { done <- a.Run(ctx, io.Discard, output) }()
 	defer func() {
 		cancel()
 		if err := <-done; err != context.Canceled {
 			t.Errorf("shutdown: %v", err)
 		}
 	}()
+	output.await(t, "agent: started")
 	client := &http.Client{Timeout: time.Second}
 	defer client.CloseIdleConnections()
 	wait := func(want string) string {
