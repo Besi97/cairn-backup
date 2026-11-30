@@ -33,6 +33,7 @@ type Result struct {
 	Outcome borg.Outcome
 	Stages  [][]TaskResult
 	Tasks   TaskCounts
+	Cleanup []TaskResult
 }
 
 type Executor struct {
@@ -128,6 +129,23 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 		if outputErr := errors.Join(presentation.err, e.Output.Err()); outputErr != nil {
 			result.Outcome = borg.Failure
 			runErr = errors.Join(runErr, outputErr)
+		}
+		if result.Outcome != borg.Success {
+			// Cleanup must still get its own deadlines after cancellation of the run.
+			cleanupCtx := context.WithoutCancel(ctx)
+			for i, task := range plan.OnFailure {
+				label := fmt.Sprintf("workflow %q on_failure task %d", plan.Name, i+1)
+				var cleaned TaskResult
+				if task.Command == nil {
+					cleaned = TaskResult{Result: borg.Result{Outcome: borg.Failure, ExitCode: -1}, Err: errors.New("invalid cleanup command")}
+				} else {
+					cleaned.Result, cleaned.Err = runCommand(cleanupCtx, e.Runner, e.Output, label, task.Command)
+				}
+				result.Cleanup = append(result.Cleanup, cleaned)
+				if cleaned.Err != nil {
+					runErr = errors.Join(runErr, fmt.Errorf("on_failure task %d: %w", i+1, cleaned.Err))
+				}
+			}
 		}
 		events.Emit(lifecycle.Event{Kind: lifecycle.RunFinished, Outcome: lifecycle.FromBorg(result.Outcome)})
 	}()
