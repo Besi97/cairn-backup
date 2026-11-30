@@ -92,6 +92,13 @@ func (m Model) workflowDetail(name string) string {
 				m.configuredFields("workflows", name, "on_failure", strconv.Itoa(i)))
 		}
 	}
+	if len(w.Finally) > 0 {
+		cleanup += "\n\n" + heading("Finally cleanup")
+		for i := range w.Finally {
+			cleanup += "\n\n" + section(fmt.Sprintf("Finally task %d", i+1),
+				m.configuredFields("workflows", name, "finally", strconv.Itoa(i)))
+		}
+	}
 	return section("Workflow: "+config.DisplayText(name), m.schedule(w)) + "\n\n" +
 		section("Execution plan", counted(len(w.Stages), "stage", "stages")+" · "+counted(count, "task", "tasks")+
 			"\n\nStages run in order.\nTasks within a stage run concurrently.") + cleanup +

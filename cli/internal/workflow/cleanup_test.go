@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -213,7 +214,7 @@ func TestLockedCancellationBoundary(t *testing.T) {
 	marker := filepath.Join(dir, "cleanup")
 	plan := Plan{Name: "test", Stages: [][]Task{{{Type: "backup"}}}, OnFailure: []Task{
 		{Type: "command", Command: &Command{Program: "/usr/bin/touch", Args: []string{marker}, Timeout: time.Second}},
-	}}
+	}, Finally: []Task{{Type: "command", Command: &Command{Program: "/bin/true", Timeout: time.Second}}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = (Executor{}).RunLocked(ctx, identity, plan)
@@ -246,7 +247,7 @@ func TestLockedCancellationBoundary(t *testing.T) {
 		return nil
 	})
 	result, err := (Executor{}).RunLocked(ctx, identity, plan)
-	if !errors.Is(err, context.Canceled) || result.Outcome != borg.Interrupted || len(result.Cleanup) != 1 {
+	if !errors.Is(err, context.Canceled) || result.Outcome != borg.Interrupted || len(result.Cleanup) != 2 {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
 	if _, err := os.Stat(marker); err != nil {
@@ -272,5 +273,117 @@ func TestOnFailureRejectsOtherTasks(t *testing.T) {
 		if _, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir}); err == nil {
 			t.Fatalf("accepted %s", task)
 		}
+	}
+}
+
+func TestFinallyOrderingOutcomesAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		outcome borg.Outcome
+		cancel  bool
+	}{
+		{"success", borg.Success, false},
+		{"warning", borg.Warning, false},
+		{"failure", borg.Failure, false},
+		{"cancellation", borg.Interrupted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			runner := runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+				if tc.cancel {
+					cancel()
+					return borg.Result{Outcome: tc.outcome}, context.Canceled
+				}
+				return borg.Result{Outcome: tc.outcome}, nil
+			})
+			task := func(script string) Task {
+				return Task{Type: "shell", Command: &Command{Program: "/bin/sh", Args: []string{"-c", script}, Timeout: time.Second}}
+			}
+			plan := Plan{Name: "test", Stages: [][]Task{{{Type: "backup"}}},
+				OnFailure: []Task{task("echo failure; exit 7")},
+				Finally:   []Task{task("echo finally; exit 8"), task("echo last")}}
+			var output bytes.Buffer
+			var events []lifecycle.Event
+			ctx = lifecycle.WithObserver(ctx, func(e lifecycle.Event) error { events = append(events, e); return nil })
+			result, err := (Executor{Runner: runner, Stdout: &output}).Run(ctx, plan)
+			if result.Outcome != tc.outcome || err == nil || !strings.Contains(err.Error(), "finally task 1") || !strings.Contains(output.String(), "last") {
+				t.Fatalf("result=%+v err=%v output=%s", result, err, &output)
+			}
+			if tc.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("lost cancellation: %v", err)
+			}
+			if tc.outcome != borg.Success && (!strings.Contains(err.Error(), "on_failure task 1") || strings.Index(output.String(), "failure") > strings.Index(output.String(), "finally")) {
+				t.Fatalf("ordering/error: %v %s", err, &output)
+			}
+			var phases []string
+			for _, e := range events {
+				if e.Kind == lifecycle.CleanupFinished {
+					phases = append(phases, e.CleanupPhase)
+				}
+			}
+			if phases[len(phases)-1] != "finally" || len(phases) != len(result.Cleanup) {
+				t.Fatalf("phases=%v", phases)
+			}
+		})
+	}
+}
+
+func TestFinallyTimeoutAndUnsafeProcess(t *testing.T) {
+	task := func(script string, timeout time.Duration) Task {
+		return Task{Type: "shell", Command: &Command{Program: "/bin/sh", Args: []string{"-c", script}, Timeout: timeout}}
+	}
+	plan := Plan{Stages: [][]Task{{{Type: "backup"}}}, Finally: []Task{task("sleep 10", 100*time.Millisecond), task("true", time.Second)}}
+	runner := runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+		return borg.Result{Outcome: borg.Success}, nil
+	})
+	result, err := (Executor{Runner: runner}).Run(context.Background(), plan)
+	if result.Outcome != borg.Success || len(result.Cleanup) != 2 || !strings.Contains(err.Error(), "command timed out") || result.Cleanup[1].Err != nil {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	runner = runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+		return borg.Result{Outcome: borg.Failure}, borg.ErrProcessGroupNotStopped
+	})
+	plan.OnFailure = []Task{task("true", time.Second), task("true", time.Second)}
+	var events []lifecycle.Event
+	ctx := lifecycle.WithObserver(context.Background(), func(e lifecycle.Event) error { events = append(events, e); return nil })
+	result, err = (Executor{Runner: runner}).Run(ctx, plan)
+	if len(result.Cleanup) != 0 || !strings.Contains(err.Error(), "on_failure cleanup skipped") ||
+		!strings.Contains(err.Error(), "finally cleanup skipped") {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	skipped := map[string][]int{}
+	for _, e := range events {
+		if e.Kind == lifecycle.CleanupSkipped && e.Reason == lifecycle.ProcessNotStopped {
+			skipped[e.CleanupPhase] = append(skipped[e.CleanupPhase], e.Task)
+		}
+	}
+	if !slices.Equal(skipped["on_failure"], []int{1, 2}) || !slices.Equal(skipped["finally"], []int{1, 2}) {
+		t.Fatalf("events=%+v", events)
+	}
+}
+
+func TestFinallyConfigValidationAndDefault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	prefix := "version: 1\nrepositories: {}\nworkflows:\n  test:\n    stages:\n      - tasks:\n          - {type: command, program: /bin/true}\n    finally:\n      - "
+	for _, invalid := range []string{"{type: backup, repository: local, sources: [.]}", "{type: command, program: /bin/true, timeout_seconds: 0}", "{type: shell, shell: /bin/sh, command: ''}"} {
+		if err := os.WriteFile(path, []byte(prefix+invalid+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir}); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+	if err := os.WriteFile(path, []byte(prefix+"{type: command, program: /bin/true}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := Prepare(cfg, "test", time.Now())
+	if err != nil || plan.Finally[0].Command.Timeout != 5*time.Minute {
+		t.Fatalf("plan=%+v err=%v", plan, err)
 	}
 }

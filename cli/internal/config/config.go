@@ -45,6 +45,7 @@ type Workflow struct {
 	Timezone  string  `json:"timezone"`
 	Stages    []Stage `json:"stages"`
 	OnFailure []Task  `json:"on_failure"`
+	Finally   []Task  `json:"finally"`
 }
 
 type Stage struct {

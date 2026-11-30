@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/history"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 )
 
@@ -92,6 +94,49 @@ func TestObservedAgentShutdown(t *testing.T) {
 	output, cancel, _ := runObserved(t, a)
 	cancel()
 	output.await(t, "agent: stopped")
+}
+
+func TestScheduledFinallyFailurePreservesOutcomeAndHistory(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	a, clock := newTestAgent(t, `  nightly:
+    cron: "* * * * *"
+    stages: [{tasks: [{type: command, program: /bin/true}]}]
+    finally: [{type: command, program: /bin/sh, args: ["-c", "exit 8"]}]
+`, instant("2026-01-01T00:00:00Z"))
+	store, err := history.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	observationCtx, stopObserving := context.WithTimeout(t.Context(), time.Minute)
+	defer stopObserving()
+	ctx, cancel := context.WithCancel(lifecycle.WithObserver(observationCtx, store.Observe))
+	output := &observedOutput{ctx: observationCtx, changed: make(chan struct{}, 1)}
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx, output, output) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("agent shutdown: %v", err)
+		}
+	}()
+	output.await(t, "agent: started")
+	clock.set(instant("2026-01-01T00:01:00Z"))
+	output.await(t, `workflow "nightly" completed;`)
+	text := output.text()
+	if !strings.Contains(text, "finally task 1: command exited with code 8") ||
+		strings.Contains(text, `workflow "nightly" failed`) {
+		t.Fatalf("incorrect scheduled report:\n%s", text)
+	}
+	runs, err := store.List()
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("history runs=%+v err=%v", runs, err)
+	}
+	run := runs[0]
+	if run.Outcome != lifecycle.Success || run.Source != lifecycle.Scheduled || run.Incomplete ||
+		run.Tasks.Success != 1 || run.Cleanup.Failure != 1 {
+		t.Fatalf("inconsistent history: %+v", run)
+	}
 }
 
 func realBorg(t *testing.T) string {
