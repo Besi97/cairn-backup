@@ -241,6 +241,29 @@ commands above. Shell commands are trusted code and run with Cairn's permissions
 their text is visible in configuration browsing and may be visible to local
 processes. Do not put secrets in command strings or output.
 
+### Cleanup after failure
+
+An optional workflow-level `on_failure` list contains trusted `command` and
+`shell` tasks, using the same fields and five-minute default timeout as above:
+
+```yaml
+on_failure:
+  - {type: command, program: /usr/local/bin/cleanup}
+  - {type: shell, shell: /bin/sh, command: "echo cleanup finished"}
+```
+
+After execution stops with a warning (including in the final stage), failure,
+timeout, or cancellation, these tasks run sequentially, even if one fails.
+Each has its own timeout and runs after normal tasks have returned. Cancellation
+of the normal run does not cancel cleanup. The original outcome is retained and
+cleanup errors are reported separately. Cleanup is skipped if a normal process
+group cannot be confirmed stopped; remaining cleanup is also skipped if a cleanup
+process group cannot be confirmed stopped. Cleanup runs only after the workflow
+lock is acquired and execution is entered; cancellation or failure before that
+boundary does not run cleanup. Cleanup is best effort, not rollback;
+it cannot run after a crash or forced termination. It does not coordinate shared
+resources across workflows.
+
 Cross-process workflow overlap protection rejects a duplicate manual invocation
 with exit code `2`, without waiting or starting Borg. Manual runs start immediately
 regardless of cron or timezone. Borg's repository/cache locks remain authoritative.

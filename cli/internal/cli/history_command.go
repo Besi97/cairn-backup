@@ -72,12 +72,14 @@ func writeHistory(out io.Writer, runs []history.Observation, incomplete bool) er
 		if _, err := fmt.Fprintf(out, "\nrun %q workflow=%q operation=%q source=%s preview=%t config=%s\n"+
 			"  outcome=%s incomplete=%t partial=%t reason=%q owner=%s lock=%s\n"+
 			"  observed=%s first=%s started=%s finished=%s due=%s sequence=%d\n"+
-			"  tasks: success=%d warning=%d failure=%d interrupted=%d skipped=%d\n",
+			"  tasks: success=%d warning=%d failure=%d interrupted=%d skipped=%d\n"+
+			"  cleanup: success=%d failure=%d interrupted=%d skipped=%d\n",
 			s.RunID, s.Workflow, s.Operation, s.Source, s.Preview, config,
 			outcome, s.Incomplete, s.Partial, s.Reason, run.Owner, run.Lock,
 			historyTime(&s.LastObserved), historyTime(&s.FirstObserved), historyTime(s.StartedAt),
 			historyTime(s.FinishedAt), historyTime(&s.ScheduledAt), s.Sequence,
-			s.Tasks.Success, s.Tasks.Warning, s.Tasks.Failure, s.Tasks.Interrupted, s.Tasks.Skipped); err != nil {
+			s.Tasks.Success, s.Tasks.Warning, s.Tasks.Failure, s.Tasks.Interrupted, s.Tasks.Skipped,
+			s.Cleanup.Success, s.Cleanup.Failure, s.Cleanup.Interrupted, s.Cleanup.Skipped); err != nil {
 			return err
 		}
 		for _, r := range s.Recovery {

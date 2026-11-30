@@ -146,6 +146,7 @@ func TestCommandHelper(t *testing.T) {
 					mode = os.Args[i+3]
 				}
 				child := exec.Command(os.Args[0], "-test.run=^TestCommandHelper$", "--", mode, os.Args[i+2])
+				child.Stdout = os.Stdout
 				if child.Start() != nil {
 					os.Exit(3)
 				}
@@ -180,6 +181,15 @@ func TestCommandHelper(t *testing.T) {
 				<-signals
 				_ = os.WriteFile(os.Args[i+2]+".stopped", []byte("stopped"), 0600)
 				time.Sleep(300 * time.Millisecond)
+				os.Exit(0)
+			case "child-cleanup-output":
+				signals := make(chan os.Signal, 1)
+				signal.Notify(signals, syscall.SIGTERM)
+				if os.WriteFile(os.Args[i+2], []byte("ready"), 0600) != nil {
+					os.Exit(4)
+				}
+				<-signals
+				fmt.Fprintln(os.Stdout, "descendant cleanup started")
 				os.Exit(0)
 			}
 		}
@@ -403,6 +413,68 @@ type commandWriter chan string
 func (w commandWriter) Write(p []byte) (int, error) {
 	w <- string(p)
 	return len(p), nil
+}
+
+type cancelOnCommandOutput struct {
+	cancel context.CancelFunc
+	text   string
+}
+
+func (w cancelOnCommandOutput) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(w.text)) {
+		w.cancel()
+	}
+	return len(p), nil
+}
+
+func TestExecutorCancellationDuringProcessCleanup(t *testing.T) {
+	t.Setenv("CAIRN_COMMAND_HELPER", "1")
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := func(args ...string) Task {
+		return Task{Type: "command", Command: &Command{
+			Program: binary, Args: append([]string{"-test.run=^TestCommandHelper$", "--"}, args...),
+			Timeout: 10 * time.Second,
+		}}
+	}
+	for _, moreStages := range []bool{false, true} {
+		t.Run(fmt.Sprintf("more_stages=%v", moreStages), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ready := filepath.Join(t.TempDir(), "ready")
+			plan := Plan{Stages: [][]Task{{command("descendant", ready, "child-cleanup-output")}},
+				OnFailure: []Task{command("echo", "cleanup")}}
+			if moreStages {
+				plan.Stages = append(plan.Stages, []Task{command("fail")})
+			}
+			result, err := (Executor{Stdout: cancelOnCommandOutput{cancel, "descendant cleanup started"}}).Run(ctx, plan)
+			if ctx.Err() == nil || len(result.Stages) != 1 || result.Stages[0][0].Result.Outcome != borg.Success ||
+				result.Stages[0][0].Err != nil {
+				t.Fatalf("result=%+v err=%v context=%v", result, err, ctx.Err())
+			}
+			if moreStages {
+				if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) || len(result.Cleanup) != 1 || result.Cleanup[0].Result.Outcome != borg.Success {
+					t.Fatalf("result=%+v err=%v", result, err)
+				}
+			} else if result.Outcome != borg.Success || err != nil || len(result.Cleanup) != 0 {
+				t.Fatalf("result=%+v err=%v", result, err)
+			}
+		})
+	}
+	t.Run("active task", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		plan := Plan{Stages: [][]Task{{command("deadline-cleanup")}}, OnFailure: []Task{command("echo", "cleanup")}}
+		result, err := (Executor{Stdout: cancelOnCommandOutput{cancel, "ready"}}).Run(ctx, plan)
+		if !errors.Is(err, context.Canceled) || result.Outcome != borg.Interrupted ||
+			len(result.Stages) != 1 || result.Stages[0][0].Result.Outcome != borg.Interrupted ||
+			len(result.Cleanup) != 1 || result.Cleanup[0].Result.Outcome != borg.Success {
+			t.Fatalf("result=%+v err=%v", result, err)
+		}
+	})
 }
 
 // controlledDeadline lets the test expire the parent at a process handshake.

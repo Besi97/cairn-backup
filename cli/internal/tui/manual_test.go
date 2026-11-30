@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,6 +20,64 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
+
+type manualOperation func(context.Context, borg.Request) (borg.Result, error)
+
+func (f manualOperation) Run(ctx context.Context, req borg.Request) (borg.Result, error) {
+	return f(ctx, req)
+}
+
+func TestManualShowsBlockedCleanupProgress(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "release")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := manualModel(t)
+	started := make(chan struct{})
+	m.runs.run = func(ctx context.Context, _ workflow.Manual) (workflow.Result, error) {
+		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
+			if event.Kind == lifecycle.CleanupStarted {
+				close(started)
+			}
+			return nil
+		})
+		plan := workflow.Plan{Stages: [][]workflow.Task{{{Type: "backup"}}}, OnFailure: []workflow.Task{
+			{Type: "shell", Command: &workflow.Command{Program: "/bin/sh", Args: []string{"-c", "read line < \"$1\"", "sh", fifo}, Timeout: 5 * time.Second}},
+		}}
+		runner := manualOperation(func(context.Context, borg.Request) (borg.Result, error) {
+			return borg.Result{Outcome: borg.Warning}, nil
+		})
+		return (workflow.Executor{Runner: runner, Stdout: io.Discard, Stderr: io.Discard}).Run(ctx, plan)
+	}
+	m, _ = press(m, 's', 0)
+	m, cmd := press(m, 'y', 0)
+	<-started
+	next, cmd := m.Update(cmd())
+	m = next.(Model)
+	if !m.runs.active || !strings.Contains(m.View().Content, "cleanup task 1 started") {
+		t.Fatalf("blocked cleanup not visible: %q", m.View().Content)
+	}
+	f, err := os.OpenFile(fifo, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("release\n")
+	_ = f.Close()
+	<-m.runs.done
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if m.runs.active || !strings.Contains(m.runs.message, "WARNING") {
+		t.Fatalf("completion: %q", m.runs.message)
+	}
+	for _, event := range []lifecycle.Event{
+		{Kind: lifecycle.CleanupFinished, Task: 2, Outcome: lifecycle.Success},
+		{Kind: lifecycle.CleanupSkipped, Task: 3, Outcome: lifecycle.Skipped},
+	} {
+		if !strings.Contains(progressMessage(event), string(event.Outcome)) {
+			t.Fatalf("missing progress for %+v", event)
+		}
+	}
+}
 
 func manualModel(t *testing.T) Model {
 	t.Helper()
@@ -59,6 +119,41 @@ func TestCommandConfirmationShowsEffectiveTimeout(t *testing.T) {
 	}
 	if strings.Contains(text, "private-shell-text") {
 		t.Fatal("confirmation exposed shell text")
+	}
+}
+
+func TestCleanupConfirmationAndInspector(t *testing.T) {
+	m := manualModel(t)
+	w := m.selected.Workflows["alpha"]
+	w.OnFailure = []config.Task{{Type: "shell"}}
+	m.selected.Workflows["alpha"] = w
+	m.prepared = &workflow.Manual{Plan: workflow.Plan{Name: "alpha", OnFailure: []workflow.Task{
+		{Type: "shell", Command: &workflow.Command{Timeout: 42 * time.Second}},
+	}}}
+	for _, text := range []string{m.confirmation(), m.workflowDetail("alpha")} {
+		if !strings.Contains(text, "On failure cleanup") {
+			t.Fatalf("cleanup missing: %q", text)
+		}
+	}
+	if text := m.confirmation(); !strings.Contains(text, "warning, failure or interruption") || !strings.Contains(text, "42s") {
+		t.Fatalf("cleanup details missing: %q", text)
+	}
+}
+
+func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
+	for _, tc := range []struct {
+		outcome borg.Outcome
+		want    string
+	}{{borg.Warning, "WARNING"}, {borg.Failure, "FAILED"}, {borg.Interrupted, "INTERRUPTED"}} {
+		r := newManualRunner()
+		r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+			return workflow.Result{Outcome: tc.outcome}, &workflow.CleanupError{Err: errors.New("private details")}
+		}
+		msg := r.start(workflow.Manual{})().(manualDone).message
+		if !strings.Contains(msg, tc.want) || !strings.Contains(msg, "Cleanup failed or was skipped") || strings.Contains(msg, "private details") {
+			t.Fatalf("message=%q", msg)
+		}
+		r.close()
 	}
 }
 

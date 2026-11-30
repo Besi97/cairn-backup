@@ -23,8 +23,9 @@ import (
 // Plan contains prepared operations, not open files or running subprocesses.
 // Treat it as sensitive: its requests may contain inline credentials.
 type Plan struct {
-	Name   string
-	Stages [][]Task
+	Name      string
+	Stages    [][]Task
+	OnFailure []Task
 }
 
 type Task struct {
@@ -52,25 +53,22 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 		return Plan{}, fmt.Errorf("unknown workflow %q", name)
 	}
 	plan := Plan{Name: name}
+	for i, task := range definition.OnFailure {
+		prepared, err := prepareCommand(task, selected.Directory)
+		if err != nil {
+			return Plan{}, fmt.Errorf("on_failure task %d: %w", i+1, err)
+		}
+		plan.OnFailure = append(plan.OnFailure, prepared)
+	}
 	for i, stage := range definition.Stages {
 		tasks := make([]Task, 0, len(stage.Tasks))
 		for j, task := range stage.Tasks {
 			if task.Type == "command" || task.Type == "shell" {
-				timeout := task.TimeoutSeconds
-				if timeout == 0 {
-					timeout = config.DefaultCommandTimeoutSeconds
+				prepared, err := prepareCommand(task, selected.Directory)
+				if err != nil {
+					return Plan{}, fmt.Errorf("stage %d task %d: %w", i+1, j+1, err)
 				}
-				if timeout < 0 || int64(timeout) > int64(math.MaxInt64)/int64(time.Second) {
-					return Plan{}, fmt.Errorf("stage %d task %d: invalid command timeout", i+1, j+1)
-				}
-				program, args, scope := task.Program, append([]string(nil), task.Args...), "trusted executable command"
-				if task.Type == "shell" {
-					program, args, scope = task.Shell, []string{"-c", task.Command}, "trusted shell command"
-				}
-				tasks = append(tasks, Task{Type: task.Type, Scope: scope, Command: &Command{
-					Program: program, Args: args, Dir: selected.Directory,
-					Timeout: time.Duration(timeout) * time.Second,
-				}})
+				tasks = append(tasks, prepared)
 				continue
 			}
 			repository, ok := selected.Repositories[task.Repository]
@@ -87,6 +85,23 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 		plan.Stages = append(plan.Stages, tasks)
 	}
 	return plan, nil
+}
+
+func prepareCommand(task config.Task, directory string) (Task, error) {
+	timeout := task.TimeoutSeconds
+	if timeout == 0 {
+		timeout = config.DefaultCommandTimeoutSeconds
+	}
+	if timeout < 0 || int64(timeout) > int64(math.MaxInt64)/int64(time.Second) {
+		return Task{}, fmt.Errorf("invalid command timeout")
+	}
+	program, args, scope := task.Program, append([]string(nil), task.Args...), "trusted executable command"
+	if task.Type == "shell" {
+		program, args, scope = task.Shell, []string{"-c", task.Command}, "trusted shell command"
+	}
+	return Task{Type: task.Type, Scope: scope, Command: &Command{
+		Program: program, Args: args, Dir: directory, Timeout: time.Duration(timeout) * time.Second,
+	}}, nil
 }
 
 func prepareTask(task config.Task, repository config.Repository, directory string, now time.Time) (Task, error) {

@@ -41,9 +41,10 @@ type Repository struct {
 }
 
 type Workflow struct {
-	Cron     string  `json:"cron"`
-	Timezone string  `json:"timezone"`
-	Stages   []Stage `json:"stages"`
+	Cron      string  `json:"cron"`
+	Timezone  string  `json:"timezone"`
+	Stages    []Stage `json:"stages"`
+	OnFailure []Task  `json:"on_failure"`
 }
 
 type Stage struct {

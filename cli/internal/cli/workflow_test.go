@@ -89,6 +89,91 @@ func TestWorkflowCLI(t *testing.T) {
 	}
 }
 
+func TestWorkflowCancellationDuringCleanupKeepsOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		exit, outcome string
+		code          int
+	}{{"1", "completed with warnings", 1}, {"2", "failed", 2}} {
+		t.Run(tc.exit, func(t *testing.T) {
+			fakeBorgEnvironment(t)
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			t.Setenv("FAKE_EXIT", tc.exit)
+			path := writeWorkflowConfig(t, workflowConfig+`    on_failure:
+      - {type: shell, shell: /bin/sh, command: "echo CLEANUP; exit 7"}
+`)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var stdout, stderr bytes.Buffer
+			code := Run(ctx, []string{"workflow", "run", "manual", "--config", path},
+				cancelOnText{&stdout, "CLEANUP", cancel}, &stderr, "test")
+			if ctx.Err() == nil || code != tc.code || !strings.Contains(stdout.String(), tc.outcome) ||
+				!strings.Contains(stderr.String(), "on_failure task 1") || strings.Contains(stderr.String(), "Interrupted:") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+		})
+	}
+}
+
+func TestWorkflowSummaryFailureRetainsRunErrors(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks: [{type: shell, shell: /bin/sh, command: "exit 6"}]
+    on_failure:
+      - {type: shell, shell: /bin/sh, command: "exit 7"}
+`)
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path},
+		failMatchingWriter{&stdout, `Workflow "manual"`}, &stderr, "test")
+	for _, want := range []string{"code 6", "on_failure task 1", "code 7", "selected output failure"} {
+		if code != 2 || !strings.Contains(stderr.String(), want) {
+			t.Fatalf("missing %q: code=%d stdout=%q stderr=%q", want, code, &stdout, &stderr)
+		}
+	}
+}
+
+func TestWorkflowOutputFailureDoesNotFailSilentCleanup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks: [{type: shell, shell: /bin/sh, command: "echo trigger; exit 6"}]
+    on_failure:
+      - {type: command, program: /bin/true}
+`)
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path},
+		failMatchingWriter{&stdout, "trigger"}, &stderr, "test")
+	if code != 2 || !strings.Contains(stderr.String(), "selected output failure") ||
+		strings.Contains(stderr.String(), "on_failure task 1") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
+}
+
+func TestWorkflowCancellationAndSummaryFailure(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks: [{type: shell, shell: /bin/sh, command: "echo READY; sleep 30"}]
+`)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	out := cancelOnText{failMatchingWriter{&stdout, `Workflow "manual"`}, "READY", cancel}
+	code := Run(ctx, []string{"workflow", "run", "manual", "--config", path}, out, &stderr, "test")
+	if code != 143 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "selected output failure") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
+}
+
 func TestWorkflowCheckOutcomes(t *testing.T) {
 	for _, verify := range []bool{false, true} {
 		for _, tt := range []struct {

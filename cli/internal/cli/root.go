@@ -11,6 +11,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 
 	"github.com/spf13/cobra"
 )
@@ -40,8 +41,7 @@ func (e *exitError) Unwrap() error { return e.err }
 
 type invocationResultKey struct{}
 
-// Single Borg operations decide their outcome before returning to Cobra. Other
-// commands, including multi-step workflows, retain invocation-level cancellation.
+// Operations record their outcome once cancellation can no longer change it.
 func recordBorgResult(ctx context.Context, result borg.Result, err error) {
 	if completed, ok := ctx.Value(invocationResultKey{}).(*bool); ok {
 		*completed = result.Outcome != borg.Interrupted || !borg.IsCancellation(err)
@@ -75,7 +75,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 	if ctx.Err() != nil && !completed {
 		fmt.Fprintf(stderr, "Interrupted: %v\n", context.Cause(ctx))
 		var secondary *borg.SecondaryError
-		if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) {
+		var cleanup *workflow.CleanupError
+		if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup) {
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 		}
 		return 128 + int(cancellation.From(ctx))

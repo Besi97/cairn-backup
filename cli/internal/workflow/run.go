@@ -28,11 +28,18 @@ type TaskResult struct {
 	Recovery *report.Evidence
 }
 
+// CleanupError identifies a cleanup problem separately from the run outcome.
+type CleanupError struct{ Err error }
+
+func (e *CleanupError) Error() string { return e.Err.Error() }
+func (e *CleanupError) Unwrap() error { return e.Err }
+
 // Stages includes started stages in configuration order; Tasks also counts skips.
 type Result struct {
 	Outcome borg.Outcome
 	Stages  [][]TaskResult
 	Tasks   TaskCounts
+	Cleanup []TaskResult
 }
 
 type Executor struct {
@@ -119,15 +126,53 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 	events.Emit(lifecycle.Event{Kind: lifecycle.RunStarted})
 	defer func() {
 		reason := lifecycle.PriorFailure
-		if ctx.Err() != nil {
+		if result.Outcome == borg.Interrupted {
 			reason = lifecycle.Cancelled
 		} else if result.Outcome == borg.Warning {
 			reason = lifecycle.PriorWarning
 		}
 		skipStages(events, plan, len(result.Stages), reason)
 		if outputErr := errors.Join(presentation.err, e.Output.Err()); outputErr != nil {
-			result.Outcome = borg.Failure
+			if result.Outcome == borg.Interrupted {
+				outputErr = &borg.SecondaryError{Err: outputErr}
+			} else {
+				result.Outcome = borg.Failure
+			}
 			runErr = errors.Join(runErr, outputErr)
+		}
+		if result.Outcome != borg.Success {
+			if len(plan.OnFailure) > 0 && errors.Is(runErr, borg.ErrProcessGroupNotStopped) {
+				runErr = errors.Join(runErr, &CleanupError{Err: errors.New("on_failure cleanup skipped: normal process group did not stop")})
+				for i := range plan.OnFailure {
+					events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, Task: i + 1, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
+				}
+				events.Emit(lifecycle.Event{Kind: lifecycle.RunFinished, Outcome: lifecycle.FromBorg(result.Outcome)})
+				return
+			}
+			// Cleanup must still get its own deadlines after cancellation of the run.
+			cleanupCtx := context.WithoutCancel(ctx)
+			for i, task := range plan.OnFailure {
+				label := fmt.Sprintf("workflow %q on_failure task %d", plan.Name, i+1)
+				events.Emit(lifecycle.Event{Kind: lifecycle.CleanupStarted, Task: i + 1, Operation: task.Type})
+				var cleaned TaskResult
+				if task.Command == nil {
+					cleaned = TaskResult{Result: borg.Result{Outcome: borg.Failure, ExitCode: -1}, Err: errors.New("invalid cleanup command")}
+				} else {
+					cleaned.Result, cleaned.Err = runCommand(cleanupCtx, e.Runner, e.Output, label, task.Command)
+				}
+				result.Cleanup = append(result.Cleanup, cleaned)
+				events.Emit(lifecycle.Event{Kind: lifecycle.CleanupFinished, Task: i + 1, Operation: task.Type, Outcome: lifecycle.FromBorg(cleaned.Result.Outcome)})
+				if cleaned.Err != nil {
+					runErr = errors.Join(runErr, &CleanupError{Err: fmt.Errorf("on_failure task %d: %w", i+1, cleaned.Err)})
+					if errors.Is(cleaned.Err, borg.ErrProcessGroupNotStopped) && i+1 < len(plan.OnFailure) {
+						runErr = errors.Join(runErr, &CleanupError{Err: errors.New("remaining on_failure cleanup skipped: cleanup process group did not stop")})
+						for j := i + 1; j < len(plan.OnFailure); j++ {
+							events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, Task: j + 1, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
+						}
+						break
+					}
+				}
+			}
 		}
 		events.Emit(lifecycle.Event{Kind: lifecycle.RunFinished, Outcome: lifecycle.FromBorg(result.Outcome)})
 	}()
@@ -172,7 +217,11 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 		group.Wait()
 		result.Stages = append(result.Stages, results)
 		var failures []error
+		interrupted := false
 		for j, task := range results {
+			if task.Result.Outcome == borg.Interrupted && ctx.Err() != nil && errors.Is(task.Err, ctx.Err()) {
+				interrupted = true
+			}
 			switch task.Result.Outcome {
 			case borg.Success:
 			case borg.Warning:
@@ -188,7 +237,7 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 				failures = append(failures, fmt.Errorf("stage %d task %d: %w", i+1, j+1, task.Err))
 			}
 		}
-		if err := ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil && interrupted {
 			result.Outcome = borg.Interrupted
 			events.Emit(lifecycle.Event{Kind: lifecycle.StageFinished, Stage: i + 1, Outcome: lifecycle.Interrupted})
 			return result, errors.Join(append([]error{err}, failures...)...)
@@ -198,9 +247,13 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 			return result, errors.Join(failures...)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		result.Outcome = borg.Interrupted
-		return result, err
+	// A completed last stage owns its outcome even if cancellation arrived
+	// during process cleanup. An empty plan still observes pre-cancellation.
+	if len(plan.Stages) == 0 {
+		if err := ctx.Err(); err != nil {
+			result.Outcome = borg.Interrupted
+			return result, err
+		}
 	}
 	return result, nil
 }
@@ -326,10 +379,11 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	}
 	stdout := output.Writer(true, display.Label("command stdout", attribution))
 	stderr := output.Writer(false, display.Label("command stderr", attribution))
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	outTrack, errTrack := &trackedCommandWriter{writer: stdout}, &trackedCommandWriter{writer: stderr}
+	cmd.Stdout = outTrack
+	cmd.Stderr = errTrack
 	err := borg.RunOwnedProcess(childCtx, cmd)
-	outputErr := errors.Join(stdout.Flush(), stderr.Flush(), output.Err())
+	outputErr := errors.Join(outTrack.err, errTrack.err, stdout.Flush(), stderr.Flush())
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()
 		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
@@ -364,6 +418,17 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	}
 	result.Outcome = borg.Success
 	return result, nil
+}
+
+type trackedCommandWriter struct {
+	writer io.Writer
+	err    error
+}
+
+func (w *trackedCommandWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	w.err = errors.Join(w.err, err)
+	return n, err
 }
 
 type Output = display.Output
