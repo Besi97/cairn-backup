@@ -1,0 +1,17 @@
+version: 1
+repositories:
+  local:
+    location: /srv/borg/repository
+workflows:
+  service-data:
+    stages:
+      - tasks:
+          - type: command
+            program: /usr/local/libexec/cairn/prepare-service.sh
+            args: [example.service, /srv/example/data, /srv/cairn/staging]
+            timeout_seconds: 600
+      - tasks:
+          - type: backup
+            repository: local
+            archive_prefix: service-data
+            sources: [/srv/cairn/staging/service-data.tar]
