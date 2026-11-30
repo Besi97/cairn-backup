@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,73 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 )
+
+type failingOutput struct{ err error }
+
+func (w failingOutput) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCleanupDoesNotInheritPreviousOutputFailure(t *testing.T) {
+	outputErr := errors.New("output unavailable")
+	plan := Plan{Name: "test", Stages: [][]Task{{{Type: "backup"}}}, OnFailure: []Task{
+		{Type: "command", Command: &Command{Program: "/bin/true", Timeout: time.Second}},
+		{Type: "command", Command: &Command{Program: "/bin/echo", Args: []string{"cannot display"}, Timeout: time.Second}},
+	}}
+	runner := runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+		return borg.Result{Outcome: borg.Failure}, errors.New("original failure")
+	})
+	var events []lifecycle.Event
+	ctx := lifecycle.WithObserver(t.Context(), func(event lifecycle.Event) error {
+		events = append(events, event)
+		return nil
+	})
+	result, err := (Executor{Runner: runner, Stdout: failingOutput{outputErr}, Stderr: io.Discard}).Run(ctx, plan)
+	if result.Outcome != borg.Failure || !errors.Is(err, outputErr) || len(result.Cleanup) != 2 ||
+		result.Cleanup[0].Result.Outcome != borg.Success || result.Cleanup[0].Err != nil ||
+		result.Cleanup[1].Result.Outcome != borg.Failure || !errors.Is(result.Cleanup[1].Err, outputErr) {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	var outcomes []lifecycle.Outcome
+	for _, event := range events {
+		if event.Kind == lifecycle.CleanupFinished {
+			outcomes = append(outcomes, event.Outcome)
+		}
+	}
+	if len(outcomes) != 2 || outcomes[0] != lifecycle.Success || outcomes[1] != lifecycle.Failure {
+		t.Fatalf("cleanup outcomes: %v", outcomes)
+	}
+}
+
+func TestCompletedFailureSurvivesCancellationDuringTaskCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	original := errors.New("completed failure")
+	runner := runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+		// Simulate a runner that selected the completed child before cancellation,
+		// but returned only after its descendants had stopped.
+		cancel()
+		return borg.Result{Outcome: borg.Failure, ExitCode: 2}, original
+	})
+	var events []lifecycle.Event
+	ctx = lifecycle.WithObserver(ctx, func(event lifecycle.Event) error {
+		events = append(events, event)
+		return nil
+	})
+	plan := Plan{Stages: [][]Task{{{Type: "backup"}}, {{Type: "backup"}}}, OnFailure: []Task{
+		{Type: "command", Command: &Command{Program: "/bin/true", Timeout: time.Second}},
+	}}
+	result, err := (Executor{Runner: runner}).Run(ctx, plan)
+	if result.Outcome != borg.Failure || !errors.Is(err, original) || errors.Is(err, context.Canceled) ||
+		len(result.Cleanup) != 1 || result.Cleanup[0].Err != nil {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	for _, event := range events {
+		if event.Kind == lifecycle.StageFinished && event.Outcome != lifecycle.Failure ||
+			event.Kind == lifecycle.StageSkipped && event.Reason != lifecycle.PriorFailure ||
+			event.Kind == lifecycle.RunFinished && event.Outcome != lifecycle.Failure {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+	}
+}
 
 func TestOnFailureTriggersAndPreservesOutcome(t *testing.T) {
 	for _, tc := range []struct {

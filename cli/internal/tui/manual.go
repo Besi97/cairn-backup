@@ -121,6 +121,10 @@ func progressMessage(event lifecycle.Event) string {
 		return fmt.Sprintf("RUNNING: stage %d task %d started.", event.Stage, event.Task)
 	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
+	case lifecycle.CleanupStarted:
+		return fmt.Sprintf("RUNNING: cleanup task %d started.", event.Task)
+	case lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
+		return fmt.Sprintf("RUNNING: cleanup task %d %s.", event.Task, config.DisplayText(string(event.Outcome)))
 	}
 	return ""
 }

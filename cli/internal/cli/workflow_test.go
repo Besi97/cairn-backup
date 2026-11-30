@@ -135,6 +135,26 @@ workflows:
 	}
 }
 
+func TestWorkflowOutputFailureDoesNotFailSilentCleanup(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks: [{type: shell, shell: /bin/sh, command: "echo trigger; exit 6"}]
+    on_failure:
+      - {type: command, program: /bin/true}
+`)
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path},
+		failMatchingWriter{&stdout, "trigger"}, &stderr, "test")
+	if code != 2 || !strings.Contains(stderr.String(), "selected output failure") ||
+		strings.Contains(stderr.String(), "on_failure task 1") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
+}
+
 func TestWorkflowCancellationAndSummaryFailure(t *testing.T) {
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	path := writeWorkflowConfig(t, `version: 1

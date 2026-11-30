@@ -126,7 +126,7 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 	events.Emit(lifecycle.Event{Kind: lifecycle.RunStarted})
 	defer func() {
 		reason := lifecycle.PriorFailure
-		if ctx.Err() != nil {
+		if result.Outcome == borg.Interrupted {
 			reason = lifecycle.Cancelled
 		} else if result.Outcome == borg.Warning {
 			reason = lifecycle.PriorWarning
@@ -217,7 +217,11 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 		group.Wait()
 		result.Stages = append(result.Stages, results)
 		var failures []error
+		interrupted := false
 		for j, task := range results {
+			if task.Result.Outcome == borg.Interrupted && ctx.Err() != nil && errors.Is(task.Err, ctx.Err()) {
+				interrupted = true
+			}
 			switch task.Result.Outcome {
 			case borg.Success:
 			case borg.Warning:
@@ -233,7 +237,7 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 				failures = append(failures, fmt.Errorf("stage %d task %d: %w", i+1, j+1, task.Err))
 			}
 		}
-		if err := ctx.Err(); err != nil {
+		if err := ctx.Err(); err != nil && interrupted {
 			result.Outcome = borg.Interrupted
 			events.Emit(lifecycle.Event{Kind: lifecycle.StageFinished, Stage: i + 1, Outcome: lifecycle.Interrupted})
 			return result, errors.Join(append([]error{err}, failures...)...)
@@ -371,10 +375,11 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	}
 	stdout := output.Writer(true, display.Label("command stdout", attribution))
 	stderr := output.Writer(false, display.Label("command stderr", attribution))
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
+	outTrack, errTrack := &trackedCommandWriter{writer: stdout}, &trackedCommandWriter{writer: stderr}
+	cmd.Stdout = outTrack
+	cmd.Stderr = errTrack
 	err := borg.RunOwnedProcess(childCtx, cmd)
-	outputErr := errors.Join(stdout.Flush(), stderr.Flush(), output.Err())
+	outputErr := errors.Join(outTrack.err, errTrack.err, stdout.Flush(), stderr.Flush())
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()
 		if status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && status.Signaled() {
@@ -409,6 +414,17 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 	}
 	result.Outcome = borg.Success
 	return result, nil
+}
+
+type trackedCommandWriter struct {
+	writer io.Writer
+	err    error
+}
+
+func (w *trackedCommandWriter) Write(p []byte) (int, error) {
+	n, err := w.writer.Write(p)
+	w.err = errors.Join(w.err, err)
+	return n, err
 }
 
 type Output = display.Output
