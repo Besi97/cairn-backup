@@ -247,9 +247,13 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 			return result, errors.Join(failures...)
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		result.Outcome = borg.Interrupted
-		return result, err
+	// A completed last stage owns its outcome even if cancellation arrived
+	// during process cleanup. An empty plan still observes pre-cancellation.
+	if len(plan.Stages) == 0 {
+		if err := ctx.Err(); err != nil {
+			result.Outcome = borg.Interrupted
+			return result, err
+		}
 	}
 	return result, nil
 }
