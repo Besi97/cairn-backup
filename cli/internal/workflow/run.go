@@ -133,7 +133,11 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 		}
 		skipStages(events, plan, len(result.Stages), reason)
 		if outputErr := errors.Join(presentation.err, e.Output.Err()); outputErr != nil {
-			result.Outcome = borg.Failure
+			if result.Outcome == borg.Interrupted {
+				outputErr = &borg.SecondaryError{Err: outputErr}
+			} else {
+				result.Outcome = borg.Failure
+			}
 			runErr = errors.Join(runErr, outputErr)
 		}
 		if result.Outcome != borg.Success {

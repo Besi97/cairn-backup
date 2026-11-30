@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,6 +60,41 @@ func TestCommandConfirmationShowsEffectiveTimeout(t *testing.T) {
 	}
 	if strings.Contains(text, "private-shell-text") {
 		t.Fatal("confirmation exposed shell text")
+	}
+}
+
+func TestCleanupConfirmationAndInspector(t *testing.T) {
+	m := manualModel(t)
+	w := m.selected.Workflows["alpha"]
+	w.OnFailure = []config.Task{{Type: "shell"}}
+	m.selected.Workflows["alpha"] = w
+	m.prepared = &workflow.Manual{Plan: workflow.Plan{Name: "alpha", OnFailure: []workflow.Task{
+		{Type: "shell", Command: &workflow.Command{Timeout: 42 * time.Second}},
+	}}}
+	for _, text := range []string{m.confirmation(), m.workflowDetail("alpha")} {
+		if !strings.Contains(text, "On failure cleanup") {
+			t.Fatalf("cleanup missing: %q", text)
+		}
+	}
+	if text := m.confirmation(); !strings.Contains(text, "warning, failure or interruption") || !strings.Contains(text, "42s") {
+		t.Fatalf("cleanup details missing: %q", text)
+	}
+}
+
+func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
+	for _, tc := range []struct {
+		outcome borg.Outcome
+		want    string
+	}{{borg.Warning, "WARNING"}, {borg.Failure, "FAILED"}, {borg.Interrupted, "INTERRUPTED"}} {
+		r := newManualRunner()
+		r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+			return workflow.Result{Outcome: tc.outcome}, &workflow.CleanupError{Err: errors.New("private details")}
+		}
+		msg := r.start(workflow.Manual{})().(manualDone).message
+		if !strings.Contains(msg, tc.want) || !strings.Contains(msg, "Cleanup failed or was skipped") || strings.Contains(msg, "private details") {
+			t.Fatalf("message=%q", msg)
+		}
+		r.close()
 	}
 }
 

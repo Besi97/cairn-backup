@@ -118,3 +118,19 @@ func TestCancellationCountsUnstartedTasksAsSkipped(t *testing.T) {
 		t.Fatalf("missing cancellation skips: %q", diagnostics.String())
 	}
 }
+
+type brokenOutput struct{ err error }
+
+func (w brokenOutput) Write([]byte) (int, error) { return 0, w.err }
+
+func TestCancellationPreservedWhenPresentationFails(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	writeErr := errors.New("presentation failed")
+	result, err := (Executor{Stderr: brokenOutput{writeErr}}).Run(ctx, testPlan())
+	var secondary *borg.SecondaryError
+	if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) ||
+		!errors.Is(err, writeErr) || !errors.As(err, &secondary) {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}

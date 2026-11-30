@@ -78,6 +78,9 @@ func newWorkflowCommand() *cobra.Command {
 			result, runErr := manual.Run(cmd.Context(), workflow.Executor{
 				Stdout: cmd.OutOrStdout(), Stderr: cmd.ErrOrStderr(),
 			})
+			if completed, ok := cmd.Context().Value(invocationResultKey{}).(*bool); ok {
+				*completed = result.Outcome != borg.Interrupted
+			}
 			plan := manual.Plan
 			if errors.Is(runErr, runlock.ErrBusy) {
 				return &exitError{code: exitFailure, err: fmt.Errorf("workflow %q is already running", plan.Name)}
@@ -96,7 +99,10 @@ func newWorkflowCommand() *cobra.Command {
 				skipped = fmt.Sprintf("; %d later stage(s) not started", remaining)
 			}
 			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Workflow %q %s%s; %s.\n", plan.Name, outcome, skipped, result.Tasks); err != nil {
-				return &exitError{code: exitFailure, err: err}
+				if result.Outcome == borg.Interrupted {
+					err = &borg.SecondaryError{Err: err}
+				}
+				return &exitError{code: exitFailure, err: errors.Join(runErr, err)}
 			}
 			if code != exitSuccess {
 				return &exitError{code: code, err: runErr}

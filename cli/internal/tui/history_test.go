@@ -37,6 +37,23 @@ func TestHistoryRecoveryDetailsEscape(t *testing.T) {
 	}
 }
 
+func TestHistoryShowsCleanupCountsSeparately(t *testing.T) {
+	for _, outcome := range []lifecycle.Outcome{lifecycle.Warning, lifecycle.Interrupted} {
+		m := historyModel(t)
+		m.history.runs = []history.Observation{{Summary: history.Summary{
+			Outcome: outcome,
+			Tasks:   history.TaskCounts{Warning: 1, Interrupted: 2},
+			Cleanup: history.TaskCounts{Success: 1, Failure: 2, Interrupted: 3, Skipped: 4},
+		}}}
+		text := ansi.Strip(m.runDetail())
+		for _, want := range []string{string(outcome), "warning: 1", "Interrupted: 2", "Success: 1 · failure: 2 · interrupted: 3 · skipped: 4"} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("missing %q in %q", want, text)
+			}
+		}
+	}
+}
+
 func historyModel(t *testing.T) Model {
 	t.Helper()
 	m := sizedModel()

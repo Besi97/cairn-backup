@@ -41,8 +41,7 @@ func (e *exitError) Unwrap() error { return e.err }
 
 type invocationResultKey struct{}
 
-// Single Borg operations decide their outcome before returning to Cobra. Other
-// commands, including multi-step workflows, retain invocation-level cancellation.
+// Operations record their outcome once cancellation can no longer change it.
 func recordBorgResult(ctx context.Context, result borg.Result, err error) {
 	if completed, ok := ctx.Value(invocationResultKey{}).(*bool); ok {
 		*completed = result.Outcome != borg.Interrupted || !borg.IsCancellation(err)
