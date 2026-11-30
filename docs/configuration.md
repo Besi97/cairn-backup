@@ -268,6 +268,33 @@ boundary does not run cleanup. Cleanup is best effort, not rollback;
 it cannot run after a crash or forced termination. It does not coordinate shared
 resources across workflows.
 
+#### Preparing a service
+
+The [service preparation example](examples/service-preparation.yaml) stages a
+tar archive while a systemd service is stopped, restarts it, then backs up the
+archive with Borg. Install [the helper](examples/prepare-service.sh) as the
+executable path in the configuration and adapt the service, paths, repository,
+permissions and timeout. The staging directory must already exist, have space
+for the archive, and be private to Cairn; the archive contains the service's
+data. Cairn needs `systemctl`, `tar`, and permission to manage that unit. Test
+the procedure and restore before relying on it.
+
+The service is unavailable during the copy, which may take longer than expected.
+The helper refuses to proceed unless the unit is active and only attempts a
+restart after its own stop command succeeds. Its shell trap is best effort; a
+failed or interrupted stop can still leave the unit down without a restart
+attempt. Check cleanup errors and service health, and intervene manually.
+Crashes, SIGKILL, power loss, or an expired timeout can prevent cleanup; there is
+no automatic crash recovery or rollback. A failed restart prevents the backup
+stage. The existing staged archive may remain after failure.
+
+This example assumes exclusive operational control of the unit and staging
+directory: no other workflow, administrator, or service manager should change
+the unit or use those paths during the run. Cairn does not coordinate them.
+The helper and configuration are trusted code running with Cairn's permissions;
+restrict who can modify both. A shell and these utilities are not available in
+the distroless image by default.
+
 Cross-process workflow overlap protection rejects a duplicate manual invocation
 with exit code `2`, without waiting or starting Borg. Manual runs start immediately
 regardless of cron or timezone. Borg's repository/cache locks remain authoritative.
