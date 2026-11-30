@@ -126,12 +126,13 @@ func TestCleanupConfirmationAndInspector(t *testing.T) {
 	m := manualModel(t)
 	w := m.selected.Workflows["alpha"]
 	w.OnFailure = []config.Task{{Type: "shell"}}
+	w.Finally = []config.Task{{Type: "command"}}
 	m.selected.Workflows["alpha"] = w
 	m.prepared = &workflow.Manual{Plan: workflow.Plan{Name: "alpha", OnFailure: []workflow.Task{
 		{Type: "shell", Command: &workflow.Command{Timeout: 42 * time.Second}},
-	}}}
+	}, Finally: []workflow.Task{{Type: "command", Command: &workflow.Command{Timeout: 5 * time.Minute}}}}}
 	for _, text := range []string{m.confirmation(), m.workflowDetail("alpha")} {
-		if !strings.Contains(text, "On failure cleanup") {
+		if !strings.Contains(text, "On failure cleanup") || !strings.Contains(text, "Finally cleanup") {
 			t.Fatalf("cleanup missing: %q", text)
 		}
 	}
@@ -144,7 +145,7 @@ func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
 	for _, tc := range []struct {
 		outcome borg.Outcome
 		want    string
-	}{{borg.Warning, "WARNING"}, {borg.Failure, "FAILED"}, {borg.Interrupted, "INTERRUPTED"}} {
+	}{{borg.Success, "SUCCESS"}, {borg.Warning, "WARNING"}, {borg.Failure, "FAILED"}, {borg.Interrupted, "INTERRUPTED"}} {
 		r := newManualRunner()
 		r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
 			return workflow.Result{Outcome: tc.outcome}, &workflow.CleanupError{Err: errors.New("private details")}

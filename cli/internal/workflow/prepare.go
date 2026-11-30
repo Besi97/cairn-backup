@@ -26,6 +26,7 @@ type Plan struct {
 	Name      string
 	Stages    [][]Task
 	OnFailure []Task
+	Finally   []Task
 }
 
 type Task struct {
@@ -59,6 +60,13 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 			return Plan{}, fmt.Errorf("on_failure task %d: %w", i+1, err)
 		}
 		plan.OnFailure = append(plan.OnFailure, prepared)
+	}
+	for i, task := range definition.Finally {
+		prepared, err := prepareCommand(task, selected.Directory)
+		if err != nil {
+			return Plan{}, fmt.Errorf("finally task %d: %w", i+1, err)
+		}
+		plan.Finally = append(plan.Finally, prepared)
 	}
 	for i, stage := range definition.Stages {
 		tasks := make([]Task, 0, len(stage.Tasks))

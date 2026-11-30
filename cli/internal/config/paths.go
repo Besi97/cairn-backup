@@ -107,26 +107,31 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 				return fail([]string{"workflows", name, "cron"}, err.Error())
 			}
 		}
-		for ti := range workflow.OnFailure {
-			task := &workflow.OnFailure[ti]
-			fields := []string{"workflows", name, "on_failure", strconv.Itoa(ti)}
-			if task.TimeoutSeconds == 0 {
-				task.TimeoutSeconds = DefaultCommandTimeoutSeconds
-			}
-			if task.Type == "shell" {
-				if task.Shell == "" || strings.ContainsRune(task.Shell, 0) {
-					return fail(append(fields, "shell"), "must be a nonempty executable name or path without NUL")
+		for _, cleanup := range []struct {
+			name  string
+			tasks []Task
+		}{{"on_failure", workflow.OnFailure}, {"finally", workflow.Finally}} {
+			for ti := range cleanup.tasks {
+				task := &cleanup.tasks[ti]
+				fields := []string{"workflows", name, cleanup.name, strconv.Itoa(ti)}
+				if task.TimeoutSeconds == 0 {
+					task.TimeoutSeconds = DefaultCommandTimeoutSeconds
 				}
-				if task.Command == "" || strings.ContainsRune(task.Command, 0) {
-					return fail(append(fields, "command"), "must be a nonempty command string without NUL")
-				}
-			} else {
-				if task.Program == "" || strings.ContainsRune(task.Program, 0) {
-					return fail(append(fields, "program"), "must be a nonempty executable name or path without NUL")
-				}
-				for _, arg := range task.Args {
-					if strings.ContainsRune(arg, 0) {
-						return fail(append(fields, "args"), "arguments must not contain NUL")
+				if task.Type == "shell" {
+					if task.Shell == "" || strings.ContainsRune(task.Shell, 0) {
+						return fail(append(fields, "shell"), "must be a nonempty executable name or path without NUL")
+					}
+					if task.Command == "" || strings.ContainsRune(task.Command, 0) {
+						return fail(append(fields, "command"), "must be a nonempty command string without NUL")
+					}
+				} else {
+					if task.Program == "" || strings.ContainsRune(task.Program, 0) {
+						return fail(append(fields, "program"), "must be a nonempty executable name or path without NUL")
+					}
+					for _, arg := range task.Args {
+						if strings.ContainsRune(arg, 0) {
+							return fail(append(fields, "args"), "arguments must not contain NUL")
+						}
 					}
 				}
 			}

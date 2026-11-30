@@ -87,6 +87,12 @@
           "description": "Trusted cleanup commands run sequentially after an unsuccessful workflow.",
           "items": { "oneOf": [{ "$ref": "#/$defs/commandTask" }, { "$ref": "#/$defs/shellTask" }] }
         },
+        "finally": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Trusted cleanup commands run sequentially after the workflow and on_failure cleanup.",
+          "items": { "oneOf": [{ "$ref": "#/$defs/commandTask" }, { "$ref": "#/$defs/shellTask" }] }
+        },
         "stages": {
           "type": "array",
           "minItems": 1,

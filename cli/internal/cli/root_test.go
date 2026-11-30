@@ -138,6 +138,9 @@ workflows:
           - {type: shell, shell: /bin/sh, command: "echo READY; sleep 30"}
     on_failure:
       - {type: shell, shell: /bin/sh, command: "exit 7"}
+    finally:
+      - {type: shell, shell: /bin/sh, command: "exit 8"}
+      - {type: command, program: /bin/true}
 `
 	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 		t.Fatal(err)
@@ -148,7 +151,7 @@ workflows:
 	code := Run(ctx, []string{"workflow", "run", "test", "--config", path},
 		cancelOnText{dst: &stdout, text: "READY", cancel: cancel}, &stderr, "test")
 	if code != 143 || !strings.Contains(stdout.String(), "interrupted") ||
-		!strings.Contains(stderr.String(), "on_failure task 1") || !strings.Contains(stderr.String(), "code 7") {
+		!strings.Contains(stderr.String(), "on_failure task 1") || !strings.Contains(stderr.String(), "code 7") || !strings.Contains(stderr.String(), "finally task 1") {
 		t.Fatalf("code=%d stdout=%s stderr=%s", code, &stdout, &stderr)
 	}
 	store, err := history.OpenReadOnly()
@@ -157,7 +160,7 @@ workflows:
 	}
 	defer store.Close()
 	runs, err := store.List()
-	if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Interrupted || runs[0].Cleanup.Failure != 1 {
+	if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Interrupted || runs[0].Cleanup.Failure != 2 || runs[0].Cleanup.Success != 1 {
 		t.Fatalf("history=%+v err=%v", runs, err)
 	}
 }

@@ -241,7 +241,7 @@ commands above. Shell commands are trusted code and run with Cairn's permissions
 their text is visible in configuration browsing and may be visible to local
 processes. Do not put secrets in command strings or output.
 
-### Cleanup after failure
+### Workflow cleanup
 
 An optional workflow-level `on_failure` list contains trusted `command` and
 `shell` tasks, using the same fields and five-minute default timeout as above:
@@ -250,10 +250,14 @@ An optional workflow-level `on_failure` list contains trusted `command` and
 on_failure:
   - {type: command, program: /usr/local/bin/cleanup}
   - {type: shell, shell: /bin/sh, command: "echo cleanup finished"}
+finally:
+  - {type: command, program: /usr/local/bin/release}
 ```
 
 After execution stops with a warning (including in the final stage), failure,
 timeout, or cancellation, these tasks run sequentially, even if one fails.
+The optional `finally` list accepts the same tasks and runs after normal execution
+and any `on_failure` tasks, regardless of their outcome.
 Each has its own timeout and runs after normal tasks have returned. Cancellation
 of the normal run does not cancel cleanup. The original outcome is retained and
 cleanup errors are reported separately. Cleanup is skipped if a normal process

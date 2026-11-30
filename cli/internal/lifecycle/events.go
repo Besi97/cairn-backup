@@ -54,25 +54,27 @@ const (
 
 // Event contains only attribution and lifecycle state. Repository is a configured
 // alias, never a location. Stage and Task are one-based; zero means not applicable.
+// CleanupPhase identifies on_failure or finally for cleanup events.
 // An expired-occurrence event may summarize multiple missed occurrences.
 type Event struct {
-	RunID       string
-	Sequence    uint64
-	Time        time.Time
-	Source      Source
-	ScheduledAt time.Time
-	Workflow    string
-	ConfigID    string
-	Operation   string
-	Repository  string
-	Preview     bool
-	Kind        Kind
-	Stage       int
-	Task        int
-	Outcome     Outcome
-	Reason      Reason
-	Execution   *runlock.Evidence
-	Recovery    *report.Evidence
+	RunID        string
+	Sequence     uint64
+	Time         time.Time
+	Source       Source
+	ScheduledAt  time.Time
+	Workflow     string
+	ConfigID     string
+	Operation    string
+	Repository   string
+	Preview      bool
+	Kind         Kind
+	Stage        int
+	Task         int
+	CleanupPhase string
+	Outcome      Outcome
+	Reason       Reason
+	Execution    *runlock.Evidence
+	Recovery     *report.Evidence
 }
 
 type Observer func(Event) error

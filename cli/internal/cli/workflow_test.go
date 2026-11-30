@@ -39,6 +39,25 @@ workflows:
           - {type: compact, repository: local}
 `
 
+func TestFinallyFailureReportsWithoutChangingSuccessfulExit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks:
+          - {type: command, program: /bin/true}
+    finally:
+      - {type: shell, shell: /bin/sh, command: "exit 7"}
+`)
+	var stdout, stderr bytes.Buffer
+	code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path}, &stdout, &stderr, "test")
+	if code != 0 || !strings.Contains(stdout.String(), "completed") || !strings.Contains(stderr.String(), "finally task 1") {
+		t.Fatalf("code=%d out=%s err=%s", code, &stdout, &stderr)
+	}
+}
+
 func TestWorkflowCLI(t *testing.T) {
 	for _, tt := range []struct {
 		exit  string

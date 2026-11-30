@@ -104,7 +104,7 @@ func newWorkflowCommand() *cobra.Command {
 				}
 				return &exitError{code: exitFailure, err: errors.Join(runErr, err)}
 			}
-			if code != exitSuccess {
+			if code != exitSuccess || runErr != nil {
 				return &exitError{code: code, err: runErr}
 			}
 			return nil

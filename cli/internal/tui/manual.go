@@ -69,17 +69,17 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		})
 		outcome, err := r.run(ctx, manual)
 		message := "FAILED: Borg diagnostics were not retained; check history."
+		var cleanup *workflow.CleanupError
 		switch {
 		case errors.Is(err, runlock.ErrBusy):
 			message = "BUSY: workflow already running; not queued."
 		case outcome.Outcome == borg.Interrupted:
 			message = "INTERRUPTED: check history."
-		case err == nil && outcome.Outcome == borg.Success:
+		case outcome.Outcome == borg.Success && (err == nil || errors.As(err, &cleanup)):
 			message = "SUCCESS: see History for details."
 		case outcome.Outcome == borg.Warning:
 			message = "WARNING: Borg diagnostics were not retained."
 		}
-		var cleanup *workflow.CleanupError
 		if errors.As(err, &cleanup) {
 			message += " Cleanup failed or was skipped; use the CLI for diagnostics."
 		}
@@ -122,8 +122,14 @@ func progressMessage(event lifecycle.Event) string {
 	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 	case lifecycle.CleanupStarted:
+		if event.CleanupPhase == "finally" {
+			return fmt.Sprintf("RUNNING: finally task %d started.", event.Task)
+		}
 		return fmt.Sprintf("RUNNING: cleanup task %d started.", event.Task)
 	case lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
+		if event.CleanupPhase == "finally" {
+			return fmt.Sprintf("RUNNING: finally task %d %s.", event.Task, config.DisplayText(string(event.Outcome)))
+		}
 		return fmt.Sprintf("RUNNING: cleanup task %d %s.", event.Task, config.DisplayText(string(event.Outcome)))
 	}
 	return ""
@@ -159,6 +165,13 @@ func (m Model) confirmation() string {
 		for i, task := range plan.OnFailure {
 			rows = append(rows, fmt.Sprintf("%d. %s (trusted; timeout %s)", i+1, config.DisplayText(task.Type), task.Command.Timeout),
 				m.configuredFields("workflows", plan.Name, "on_failure", strconv.Itoa(i)))
+		}
+	}
+	if len(plan.Finally) > 0 {
+		rows = append(rows, heading("Finally cleanup"), "Runs sequentially after the workflow and on failure cleanup.")
+		for i, task := range plan.Finally {
+			rows = append(rows, fmt.Sprintf("%d. %s (trusted; timeout %s)", i+1, config.DisplayText(task.Type), task.Command.Timeout),
+				m.configuredFields("workflows", plan.Name, "finally", strconv.Itoa(i)))
 		}
 	}
 	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.", "Review all stages. Press y to start; Esc cancels.")
