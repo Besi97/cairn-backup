@@ -84,9 +84,17 @@ func (m Model) workflowDetail(name string) string {
 	for _, stage := range w.Stages {
 		count += len(stage.Tasks)
 	}
+	cleanup := ""
+	if len(w.OnFailure) > 0 {
+		cleanup = "\n\n" + heading("On failure cleanup")
+		for i := range w.OnFailure {
+			cleanup += "\n\n" + section(fmt.Sprintf("Cleanup task %d", i+1),
+				m.configuredFields("workflows", name, "on_failure", strconv.Itoa(i)))
+		}
+	}
 	return section("Workflow: "+config.DisplayText(name), m.schedule(w)) + "\n\n" +
 		section("Execution plan", counted(len(w.Stages), "stage", "stages")+" · "+counted(count, "task", "tasks")+
-			"\n\nStages run in order.\nTasks within a stage run concurrently.") +
+			"\n\nStages run in order.\nTasks within a stage run concurrently.") + cleanup +
 		"\n\n" + mutedStyle.Render("Enter inspects tasks. y opens workflow YAML.")
 }
 

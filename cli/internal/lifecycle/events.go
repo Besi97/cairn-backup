@@ -20,15 +20,18 @@ type Outcome string
 type Reason string
 
 const (
-	RunStarted    Kind = "run_started"
-	RunFinished   Kind = "run_finished"
-	RunSkipped    Kind = "run_skipped"
-	StageStarted  Kind = "stage_started"
-	StageFinished Kind = "stage_finished"
-	StageSkipped  Kind = "stage_skipped"
-	TaskStarted   Kind = "task_started"
-	TaskFinished  Kind = "task_finished"
-	TaskSkipped   Kind = "task_skipped"
+	RunStarted      Kind = "run_started"
+	RunFinished     Kind = "run_finished"
+	RunSkipped      Kind = "run_skipped"
+	StageStarted    Kind = "stage_started"
+	StageFinished   Kind = "stage_finished"
+	StageSkipped    Kind = "stage_skipped"
+	TaskStarted     Kind = "task_started"
+	TaskFinished    Kind = "task_finished"
+	TaskSkipped     Kind = "task_skipped"
+	CleanupStarted  Kind = "cleanup_started"
+	CleanupFinished Kind = "cleanup_finished"
+	CleanupSkipped  Kind = "cleanup_skipped"
 
 	Manual    Source = "manual"
 	Scheduled Source = "scheduled"
@@ -46,6 +49,7 @@ const (
 	Cancelled         Reason = "cancelled"
 	PreparationFailed Reason = "preparation_failed"
 	Unavailable       Reason = "execution_unavailable"
+	ProcessNotStopped Reason = "process_group_not_stopped"
 )
 
 // Event contains only attribution and lifecycle state. Repository is a configured

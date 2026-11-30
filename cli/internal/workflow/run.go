@@ -28,6 +28,12 @@ type TaskResult struct {
 	Recovery *report.Evidence
 }
 
+// CleanupError identifies a cleanup problem separately from the run outcome.
+type CleanupError struct{ Err error }
+
+func (e *CleanupError) Error() string { return e.Err.Error() }
+func (e *CleanupError) Unwrap() error { return e.Err }
+
 // Stages includes started stages in configuration order; Tasks also counts skips.
 type Result struct {
 	Outcome borg.Outcome
@@ -131,10 +137,19 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 			runErr = errors.Join(runErr, outputErr)
 		}
 		if result.Outcome != borg.Success {
+			if len(plan.OnFailure) > 0 && errors.Is(runErr, borg.ErrProcessGroupNotStopped) {
+				runErr = errors.Join(runErr, &CleanupError{Err: errors.New("on_failure cleanup skipped: normal process group did not stop")})
+				for i := range plan.OnFailure {
+					events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, Task: i + 1, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
+				}
+				events.Emit(lifecycle.Event{Kind: lifecycle.RunFinished, Outcome: lifecycle.FromBorg(result.Outcome)})
+				return
+			}
 			// Cleanup must still get its own deadlines after cancellation of the run.
 			cleanupCtx := context.WithoutCancel(ctx)
 			for i, task := range plan.OnFailure {
 				label := fmt.Sprintf("workflow %q on_failure task %d", plan.Name, i+1)
+				events.Emit(lifecycle.Event{Kind: lifecycle.CleanupStarted, Task: i + 1, Operation: task.Type})
 				var cleaned TaskResult
 				if task.Command == nil {
 					cleaned = TaskResult{Result: borg.Result{Outcome: borg.Failure, ExitCode: -1}, Err: errors.New("invalid cleanup command")}
@@ -142,8 +157,16 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 					cleaned.Result, cleaned.Err = runCommand(cleanupCtx, e.Runner, e.Output, label, task.Command)
 				}
 				result.Cleanup = append(result.Cleanup, cleaned)
+				events.Emit(lifecycle.Event{Kind: lifecycle.CleanupFinished, Task: i + 1, Operation: task.Type, Outcome: lifecycle.FromBorg(cleaned.Result.Outcome)})
 				if cleaned.Err != nil {
-					runErr = errors.Join(runErr, fmt.Errorf("on_failure task %d: %w", i+1, cleaned.Err))
+					runErr = errors.Join(runErr, &CleanupError{Err: fmt.Errorf("on_failure task %d: %w", i+1, cleaned.Err)})
+					if errors.Is(cleaned.Err, borg.ErrProcessGroupNotStopped) && i+1 < len(plan.OnFailure) {
+						runErr = errors.Join(runErr, &CleanupError{Err: errors.New("remaining on_failure cleanup skipped: cleanup process group did not stop")})
+						for j := i + 1; j < len(plan.OnFailure); j++ {
+							events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, Task: j + 1, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
+						}
+						break
+					}
 				}
 			}
 		}

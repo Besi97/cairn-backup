@@ -65,6 +65,7 @@ type Summary struct {
 	Incomplete      bool              `json:"incomplete"`
 	Partial         bool              `json:"partial,omitempty"`
 	Tasks           TaskCounts        `json:"tasks"`
+	Cleanup         TaskCounts        `json:"cleanup,omitempty"`
 	Execution       *runlock.Evidence `json:"execution,omitempty"`
 	Recovery        []RecoveryTask    `json:"recovery,omitempty"`
 	RecoveryOmitted uint64            `json:"recovery_omitted,omitempty"`
@@ -366,6 +367,17 @@ func (s *Store) Observe(event lifecycle.Event) error {
 		case lifecycle.Skipped:
 			run.Tasks.Skipped++
 		}
+	case lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
+		switch event.Outcome {
+		case lifecycle.Success:
+			run.Cleanup.Success++
+		case lifecycle.Failure:
+			run.Cleanup.Failure++
+		case lifecycle.Interrupted:
+			run.Cleanup.Interrupted++
+		case lifecycle.Skipped:
+			run.Cleanup.Skipped++
+		}
 	}
 	if event.Recovery != nil {
 		if evidenceErr != nil || event.Kind != lifecycle.TaskFinished || event.Stage <= 0 || event.Task <= 0 || len(run.Recovery) >= MaxRecoveryTasks {
@@ -492,7 +504,8 @@ func validEvent(e lifecycle.Event) bool {
 	switch e.Kind {
 	case lifecycle.RunStarted, lifecycle.RunFinished, lifecycle.RunSkipped,
 		lifecycle.StageStarted, lifecycle.StageFinished, lifecycle.StageSkipped,
-		lifecycle.TaskStarted, lifecycle.TaskFinished, lifecycle.TaskSkipped:
+		lifecycle.TaskStarted, lifecycle.TaskFinished, lifecycle.TaskSkipped,
+		lifecycle.CleanupStarted, lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
 	default:
 		return false
 	}
@@ -503,7 +516,7 @@ func validEvent(e lifecycle.Event) bool {
 	}
 	switch e.Reason {
 	case "", lifecycle.Busy, lifecycle.Expired, lifecycle.PriorWarning, lifecycle.PriorFailure,
-		lifecycle.Cancelled, lifecycle.PreparationFailed, lifecycle.Unavailable:
+		lifecycle.Cancelled, lifecycle.PreparationFailed, lifecycle.Unavailable, lifecycle.ProcessNotStopped:
 	default:
 		return false
 	}

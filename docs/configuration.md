@@ -256,7 +256,11 @@ After execution stops with a warning (including in the final stage), failure,
 timeout, or cancellation, these tasks run sequentially, even if one fails.
 Each has its own timeout and runs after normal tasks have returned. Cancellation
 of the normal run does not cancel cleanup. The original outcome is retained and
-cleanup errors are reported separately. Cleanup is best effort, not rollback;
+cleanup errors are reported separately. Cleanup is skipped if a normal process
+group cannot be confirmed stopped; remaining cleanup is also skipped if a cleanup
+process group cannot be confirmed stopped. Cleanup runs only after the workflow
+lock is acquired and execution is entered; cancellation or failure before that
+boundary does not run cleanup. Cleanup is best effort, not rollback;
 it cannot run after a crash or forced termination. It does not coordinate shared
 resources across workflows.
 

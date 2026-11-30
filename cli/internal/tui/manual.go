@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -75,8 +76,12 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 			message = "INTERRUPTED: check history."
 		case err == nil && outcome.Outcome == borg.Success:
 			message = "SUCCESS: see History for details."
-		case err == nil && outcome.Outcome == borg.Warning:
+		case outcome.Outcome == borg.Warning:
 			message = "WARNING: Borg diagnostics were not retained."
+		}
+		var cleanup *workflow.CleanupError
+		if errors.As(err, &cleanup) {
+			message += " Cleanup failed or was skipped; use the CLI for diagnostics."
 		}
 		result <- manualDone{message}
 	}()
@@ -143,6 +148,13 @@ func (m Model) confirmation() string {
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}
+		}
+	}
+	if len(plan.OnFailure) > 0 {
+		rows = append(rows, heading("On failure cleanup"), "Runs sequentially after warning, failure or interruption.")
+		for i, task := range plan.OnFailure {
+			rows = append(rows, fmt.Sprintf("%d. %s (trusted; timeout %s)", i+1, config.DisplayText(task.Type), task.Command.Timeout),
+				m.configuredFields("workflows", plan.Name, "on_failure", strconv.Itoa(i)))
 		}
 	}
 	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.", "Review all stages. Press y to start; Esc cancels.")

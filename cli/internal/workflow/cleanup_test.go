@@ -12,6 +12,8 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 )
 
 func TestOnFailureTriggersAndPreservesOutcome(t *testing.T) {
@@ -107,6 +109,83 @@ func TestOnFailureTimeoutContinues(t *testing.T) {
 	result, err := (Executor{Runner: runner}).Run(context.Background(), plan)
 	if result.Outcome != borg.Warning || len(result.Cleanup) != 2 || !strings.Contains(err.Error(), "command timed out") || result.Cleanup[1].Err != nil {
 		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+func TestOnFailureSkipsWhenNormalProcessGroupNotStopped(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "cleanup")
+	plan := Plan{Name: "test", Stages: [][]Task{{{Type: "backup"}}}, OnFailure: []Task{
+		{Command: &Command{Program: "/usr/bin/touch", Args: []string{marker}, Timeout: time.Second}},
+	}}
+	runner := runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
+		return borg.Result{Outcome: borg.Failure}, borg.ErrProcessGroupNotStopped
+	})
+	result, err := (Executor{Runner: runner}).Run(context.Background(), plan)
+	var cleanup *CleanupError
+	if result.Outcome != borg.Failure || len(result.Cleanup) != 0 || !errors.As(err, &cleanup) ||
+		!strings.Contains(err.Error(), "cleanup skipped") {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup unexpectedly ran: %v", err)
+	}
+}
+
+func TestLockedCancellationBoundary(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, []byte("config"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := runlock.Config(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "cleanup")
+	plan := Plan{Name: "test", Stages: [][]Task{{{Type: "backup"}}}, OnFailure: []Task{
+		{Type: "command", Command: &Command{Program: "/usr/bin/touch", Args: []string{marker}, Timeout: time.Second}},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = (Executor{}).RunLocked(ctx, identity, plan)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-lock error: %v", err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cleanup ran before lock: %v", err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	defer cancel()
+	lockHeld := false
+	ctx = lifecycle.WithObserver(ctx, func(event lifecycle.Event) error {
+		if event.Kind == lifecycle.RunStarted {
+			cancel()
+		}
+		if event.Kind == lifecycle.CleanupStarted {
+			store, openErr := runlock.Open()
+			if openErr != nil {
+				t.Errorf("open lock store: %v", openErr)
+				return nil
+			}
+			defer store.Close()
+			lock, lockErr := store.Workflow(identity, plan.Name)
+			lockHeld = errors.Is(lockErr, runlock.ErrBusy)
+			if lock != nil {
+				lock.Close()
+			}
+		}
+		return nil
+	})
+	result, err := (Executor{}).RunLocked(ctx, identity, plan)
+	if !errors.Is(err, context.Canceled) || result.Outcome != borg.Interrupted || len(result.Cleanup) != 1 {
+		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("cleanup did not run after lock: %v", err)
+	}
+	if !lockHeld {
+		t.Fatal("cleanup did not hold workflow lock")
 	}
 }
 

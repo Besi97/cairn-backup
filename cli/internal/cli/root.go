@@ -11,6 +11,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 
 	"github.com/spf13/cobra"
 )
@@ -75,7 +76,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 	if ctx.Err() != nil && !completed {
 		fmt.Fprintf(stderr, "Interrupted: %v\n", context.Cause(ctx))
 		var secondary *borg.SecondaryError
-		if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) {
+		var cleanup *workflow.CleanupError
+		if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup) {
 			fmt.Fprintf(stderr, "Error: %v\n", err)
 		}
 		return 128 + int(cancellation.From(ctx))
