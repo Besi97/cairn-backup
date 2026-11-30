@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -343,19 +344,21 @@ func TestFinallyTimeoutAndUnsafeProcess(t *testing.T) {
 	runner = runnerFunc(func(context.Context, borg.Request) (borg.Result, error) {
 		return borg.Result{Outcome: borg.Failure}, borg.ErrProcessGroupNotStopped
 	})
+	plan.OnFailure = []Task{task("true", time.Second), task("true", time.Second)}
 	var events []lifecycle.Event
 	ctx := lifecycle.WithObserver(context.Background(), func(e lifecycle.Event) error { events = append(events, e); return nil })
 	result, err = (Executor{Runner: runner}).Run(ctx, plan)
-	if len(result.Cleanup) != 0 || !strings.Contains(err.Error(), "finally cleanup skipped") {
+	if len(result.Cleanup) != 0 || !strings.Contains(err.Error(), "on_failure cleanup skipped") ||
+		!strings.Contains(err.Error(), "finally cleanup skipped") {
 		t.Fatalf("result=%+v err=%v", result, err)
 	}
-	count := 0
+	skipped := map[string][]int{}
 	for _, e := range events {
-		if e.Kind == lifecycle.CleanupSkipped && e.CleanupPhase == "finally" {
-			count++
+		if e.Kind == lifecycle.CleanupSkipped && e.Reason == lifecycle.ProcessNotStopped {
+			skipped[e.CleanupPhase] = append(skipped[e.CleanupPhase], e.Task)
 		}
 	}
-	if count != 2 {
+	if !slices.Equal(skipped["on_failure"], []int{1, 2}) || !slices.Equal(skipped["finally"], []int{1, 2}) {
 		t.Fatalf("events=%+v", events)
 	}
 }

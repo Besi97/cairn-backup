@@ -205,9 +205,7 @@ func (a *Agent) Run(ctx context.Context, stdout, stderr io.Writer) error {
 				outcome := "failed"
 				switch result.Outcome {
 				case borg.Success:
-					if runErr == nil {
-						outcome = "completed"
-					}
+					outcome = "completed"
 				case borg.Warning:
 					outcome = "completed with warnings"
 				case borg.Interrupted:
