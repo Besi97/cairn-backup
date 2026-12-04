@@ -1,0 +1,85 @@
+package helperintent
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
+	state := t.TempDir()
+	s, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	intent, err := s.Begin(id, "nightly", "cairn-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Begin(id, "nightly", "cairn-other"); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("second begin: %v", err)
+	}
+	other, err := s.Begin(id, "weekly", "cairn-weekly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s, err = Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.Begin(id, "nightly", "cairn-other"); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("reopened begin: %v", err)
+	}
+	// Reopening does not make the original handle usable; clear while its store
+	// is open in production. Simulate manual recovery here.
+	_ = intent
+	files, err := os.ReadDir(filepath.Join(state, "cairn-helper-intents"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("intent files: %v, %v", files, err)
+	}
+	data, err := os.ReadFile(filepath.Join(state, "cairn-helper-intents", files[0].Name()))
+	if err != nil || string(data) != "cairn-test\n" {
+		t.Fatalf("intent contents: %q, %v", data, err)
+	}
+	if err := os.Remove(filepath.Join(state, "cairn-helper-intents", files[0].Name())); err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.Begin(id, "nightly", "cairn-next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.Clear(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRejectUnsafeInputsAndDirectory(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, helper := range []string{"", "../bad", "bad\nname", "-bad", strings.Repeat("a", 129)} {
+		if _, err := s.Begin(strings.Repeat("a", 64), "job", helper); err == nil {
+			t.Fatalf("accepted helper %q", helper)
+		}
+	}
+	if _, err := s.Begin("invalid", "job", "helper"); err == nil {
+		t.Fatal("accepted invalid identity")
+	}
+	state := t.TempDir()
+	if err := os.Symlink(t.TempDir(), filepath.Join(state, "cairn-helper-intents")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(state); err == nil {
+		t.Fatal("accepted symlinked intent directory")
+	}
+}
