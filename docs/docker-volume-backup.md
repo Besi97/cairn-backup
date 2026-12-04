@@ -46,9 +46,9 @@ separately if consistency requires it.
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
 atomically prevent deletion and recreation between inspection and creation.
-Do not remove, prune, or recreate the volume during backup. Without external
-coordination that race can produce an empty or wrong backup; this is an
-unresolved limitation, not a guarantee that the original volume was archived.
+**Operators must not remove, prune, or recreate the selected volume during
+backup.** If they do, the backup can contain an empty or wrong volume. Cairn
+does not prevent this race.
 
 Local repositories are mounted read-write. Passphrase files and SSH identity
 files are mounted read-only. SSH repositories require `identity_file` and the
