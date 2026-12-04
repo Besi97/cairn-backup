@@ -12,6 +12,7 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/drill"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/report"
@@ -94,6 +95,14 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 		return failed, err
 	}
 	defer lock.Close()
+	intents, err := helperintent.OpenDefault()
+	if err != nil {
+		return failed, err
+	}
+	defer intents.Close()
+	if err := intents.CheckWorkflow(identity.Digest(), plan.Name); err != nil {
+		return failed, fmt.Errorf("workflow helper safety check: %w", err)
+	}
 	files := []*os.File{lock}
 	if e.AgentLock != nil {
 		files = append(files, e.AgentLock)
