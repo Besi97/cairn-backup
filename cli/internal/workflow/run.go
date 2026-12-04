@@ -399,7 +399,12 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 		}
 	}
 	var cleanupErr error
-	if command.Container != "" && err != nil && cmd.Process != nil {
+	// A plain nonzero client exit may be either the container command's status
+	// or a Docker client/daemon error. Only distinguish it from loss of the
+	// client; it is not proof that the remote process stopped.
+	_, normalExit := err.(*exec.ExitError)
+	uncertainExec := err != nil && (!normalExit || result.Signal != 0) || outputErr != nil
+	if command.Container != "" && cmd.Process != nil && uncertainExec {
 		cleanupErr = &borg.SecondaryError{Err: ErrDockerExecMayBeRunning}
 	}
 	if errors.Is(err, borg.ErrProcessGroupNotStopped) {
@@ -420,6 +425,9 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 			return result, errors.Join(fmt.Errorf("command terminated by signal %d", result.Signal), cleanupErr)
 		}
 		if result.ExitCode > 0 {
+			if command.Container != "" && normalExit {
+				return result, errors.Join(fmt.Errorf("Docker client exited with code %d; container process state is not confirmed", result.ExitCode), cleanupErr)
+			}
 			return result, errors.Join(fmt.Errorf("command exited with code %d", result.ExitCode), cleanupErr)
 		}
 		return result, errors.Join(errors.New("command could not run"), cleanupErr)

@@ -257,6 +257,8 @@ stages: tasks in the same stage run concurrently. Failure, timeout or
 cancellation prevents later stages, but cancelling the local Docker client
 does **not** guarantee that the exec process stopped in the container. It may
 still write the dump, including while cleanup runs or a later workflow starts.
+Docker's nonzero exit status can also reflect a client or daemon error rather
+than the container command's exit, so it does not establish the process state.
 Check and stop it safely before retrying or using that output. The default
 timeout is 300 seconds. Output and arguments have the same sensitivity as
 executable commands; do not put secrets there.

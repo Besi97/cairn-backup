@@ -3,6 +3,7 @@ package workflow
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,10 +28,12 @@ func TestDockerExecWorkflow(t *testing.T) {
 		outcome    borg.Outcome
 		want       string
 		next       bool
+		uncertain  bool
 	}{
-		{"literal", `program: /usr/bin/printf, args: ['%s|%s', 'a b', '$(literal)']`, borg.Success, "a b|$(literal)", true},
-		{"failure", `program: /bin/false`, borg.Failure, "exited with code", false},
-		{"timeout", `program: /bin/sleep, args: ['10'], timeout_seconds: 1`, borg.Failure, "may still be running", false},
+		{"literal", `program: /usr/bin/printf, args: ['%s|%s', 'a b', '$(literal)']`, borg.Success, "a b|$(literal)", true, false},
+		{"failure", `program: /bin/false`, borg.Failure, "process state is not confirmed", false, false},
+		{"ambiguous exit", `program: /bin/sh, args: ['-c', 'exit 125']`, borg.Failure, "process state is not confirmed", false, false},
+		{"timeout", `program: /bin/sleep, args: ['10'], timeout_seconds: 1`, borg.Failure, "may still be running", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(dir, tc.name+".yaml")
@@ -58,6 +61,9 @@ func TestDockerExecWorkflow(t *testing.T) {
 			if !strings.Contains(output, tc.want) || strings.Contains(output, "NEXT") != tc.next {
 				t.Fatalf("output=%s", output)
 			}
+			if errors.Is(err, ErrDockerExecMayBeRunning) != tc.uncertain {
+				t.Fatalf("remote warning: %v", err)
+			}
 		})
 	}
 }
@@ -82,7 +88,7 @@ func TestDockerExecRealContainer(t *testing.T) {
 		want    string
 	}{
 		{"literal", []string{"printf", "%s|%s", "a b", "$(literal)"}, 5 * time.Second, false, borg.Success, "a b|$(literal)"},
-		{"failure", []string{"false"}, 5 * time.Second, false, borg.Failure, "exited with code"},
+		{"failure", []string{"false"}, 5 * time.Second, false, borg.Failure, "process state is not confirmed"},
 		{"timeout", []string{"sleep", "10"}, time.Second, false, borg.Failure, "may still be running"},
 		{"cancel", []string{"sleep", "10"}, 5 * time.Second, true, borg.Interrupted, "may still be running"},
 	} {
