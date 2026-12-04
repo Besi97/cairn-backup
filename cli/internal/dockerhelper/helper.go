@@ -187,7 +187,9 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	if !filepath.IsAbs(cacheHome) {
 		cacheHome = filepath.Join(home, ".cache")
 	}
-	spec.Request.Env = make(map[string]string)
+	// Borg records a username using Python's getpass.getuser. The host UID may
+	// not exist in the image's passwd database, even for a local repository.
+	spec.Request.Env = map[string]string{"USER": "cairn-uid-" + strconv.Itoa(os.Geteuid())}
 	for _, entry := range []struct{ key, fallback, target string }{
 		{"BORG_KEYS_DIR", filepath.Join(configHome, "borg", "keys"), "/cairn-state/keys"},
 		{"BORG_SECURITY_DIR", filepath.Join(configHome, "borg", "security"), "/cairn-state/security"},

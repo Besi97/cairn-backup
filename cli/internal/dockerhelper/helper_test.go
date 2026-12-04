@@ -68,6 +68,9 @@ exit 2
 	if !bytes.Contains(input, []byte(secret)) {
 		t.Fatal("helper did not receive selected request via stdin")
 	}
+	if !bytes.Contains(input, []byte(`"USER":"cairn-uid-`)) {
+		t.Fatal("helper must supply a Borg username for host UIDs absent from the image")
+	}
 	if err := store.CheckConfig(id); err != nil {
 		t.Fatalf("intent left after confirmed cleanup: %v", err)
 	}
