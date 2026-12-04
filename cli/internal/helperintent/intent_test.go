@@ -22,6 +22,12 @@ func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
 	if _, err := s.Begin(id, "nightly", "cairn-other"); !errors.Is(err, ErrUncertain) {
 		t.Fatalf("second begin: %v", err)
 	}
+	if err := s.CheckConfig(id); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("agent check: %v", err)
+	}
+	if err := s.CheckConfig(strings.Repeat("b", 64)); err != nil {
+		t.Fatalf("different configuration: %v", err)
+	}
 	other, err := s.Begin(id, "weekly", "cairn-weekly")
 	if err != nil {
 		t.Fatal(err)

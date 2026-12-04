@@ -13,6 +13,7 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/metrics"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
@@ -89,6 +90,14 @@ func (a *Agent) Run(ctx context.Context, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer lock.Close()
+	intents, err := helperintent.OpenDefault()
+	if err != nil {
+		return err
+	}
+	defer intents.Close()
+	if err := intents.CheckConfig(identity.Digest()); err != nil {
+		return fmt.Errorf("agent helper safety check: %w", err)
+	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	output := &streams{stdout: stdout, stderr: stderr, cancel: cancel}
