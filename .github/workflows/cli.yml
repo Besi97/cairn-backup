@@ -94,3 +94,7 @@ jobs:
         env:
           CAIRN_TEST_BORG: ${{ runner.temp }}/borg
         run: make integration-test
+      - name: Test Docker preparation and restore
+        env:
+          CAIRN_TEST_BORG: ${{ runner.temp }}/borg
+        run: make docker-integration-test

@@ -110,9 +110,10 @@ func TestCommandConfirmationShowsEffectiveTimeout(t *testing.T) {
 	m.prepared = &workflow.Manual{Plan: workflow.Plan{Stages: [][]workflow.Task{{
 		{Type: "command", Command: &workflow.Command{Timeout: 5 * time.Minute}},
 		{Type: "shell", Command: &workflow.Command{Args: []string{"-c", "private-shell-text"}, Timeout: 42 * time.Second}},
+		{Type: "docker_exec", Command: &workflow.Command{Container: "postgres", Timeout: time.Minute}},
 	}}}}
 	text := m.confirmation()
-	for _, want := range []string{"command (trusted executable; timeout 5m0s)", "shell (trusted shell command; timeout 42s)"} {
+	for _, want := range []string{"command (trusted executable; timeout 5m0s)", "shell (trusted shell command; timeout 42s)", "docker_exec (container postgres; timeout 1m0s)"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in %q", want, text)
 		}

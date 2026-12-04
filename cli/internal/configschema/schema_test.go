@@ -3,9 +3,12 @@
 package configschema
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func TestExample(t *testing.T) {
@@ -35,6 +38,9 @@ func TestValidTasks(t *testing.T) {
 		`{type: check, repository: local, verify_data: true, lock_wait: 0}`,
 		`{type: recovery_check, repository: local, archive_name: a, whole_archive: true, checks: [{kind: file_size, path: x, size: 0}]}`,
 		`{type: recovery_check, repository: local, archive_prefix: a, paths: [x], sample: {live_root: ., limit: 10000}}`,
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+		`{type: shell, shell: /bin/sh, command: "true"}`,
 	} {
 		t.Run(task, func(t *testing.T) {
 			if err := schema.Validate(taskDocument(t, task)); err != nil {
@@ -132,6 +138,14 @@ func TestInvalidTasks(t *testing.T) {
 		`{type: prune, repository: local, archive_prefix: documents, keep_daily: 7, archive_name: exact}`,
 		`{type: prune, repository: local, archive_prefix: documents, keep_daily: 7, retention: {}}`,
 		`{type: prune, repository: local, archive_prefix: documents, keep_quarterly: 1}`,
+		`{type: docker_exec, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: ""}`,
+		`{type: docker_exec, container: db, program: null}`,
+		`{type: docker_exec, container: db, program: /bin/true, shell: /bin/sh}`,
+		`{type: shell, shell: /bin/sh, command: "true", args: []}`,
+		`{type: command, program: ""}`,
+		`{type: command, program: 123}`,
+		`{type: command, program: /bin/true, container: db}`,
 	} {
 		t.Run(task, func(t *testing.T) {
 			if err := schema.Validate(taskDocument(t, task)); err == nil {
@@ -180,6 +194,147 @@ func TestTaskCommonFields(t *testing.T) {
 				stage(doc)["tasks"] = []any{value}
 				if err := schema.Validate(doc); err == nil {
 					t.Fatal("schema accepted invalid common field")
+				}
+			})
+		}
+	}
+}
+
+func TestExecutionTaskFields(t *testing.T) {
+	schema := loadSchema(t)
+	for _, task := range []string{
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+		`{type: shell, shell: /bin/sh, command: "true"}`,
+	} {
+		for _, tt := range []struct {
+			field string
+			valid bool
+		}{
+			{`timeout_seconds: 1`, true},
+			{`timeout_seconds: 9223372036`, true},
+			{`timeout_seconds: 0`, false},
+			{`timeout_seconds: -1`, false},
+			{`timeout_seconds: 9223372037`, false},
+			{`timeout_seconds: 1.5`, false},
+			{`timeout_seconds: null`, false},
+			{`timeout_seconds: "1"`, false},
+			{`lock_wait: 1`, false},
+		} {
+			t.Run(task+" "+tt.field, func(t *testing.T) {
+				value := yamlValue(t, task).(map[string]any)
+				for key, entry := range yamlValue(t, "{"+tt.field+"}").(map[string]any) {
+					value[key] = entry
+				}
+				doc := baseDocument(t)
+				stage(doc)["tasks"] = []any{value}
+				err := schema.Validate(doc)
+				if (err == nil) != tt.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tt.valid)
+				}
+			})
+		}
+	}
+	for _, task := range []string{
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+	} {
+		for _, tt := range []struct {
+			field string
+			valid bool
+		}{
+			{`args: []`, true},
+			{`args: ["", "a b", "$(literal)"]`, true},
+			{`args: null`, false},
+			{`args: "a"`, false},
+			{`args: [1]`, false},
+			{`args: [null]`, false},
+		} {
+			t.Run(task+" "+tt.field, func(t *testing.T) {
+				value := yamlValue(t, task).(map[string]any)
+				for key, entry := range yamlValue(t, "{"+tt.field+"}").(map[string]any) {
+					value[key] = entry
+				}
+				doc := baseDocument(t)
+				stage(doc)["tasks"] = []any{value}
+				err := schema.Validate(doc)
+				if (err == nil) != tt.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tt.valid)
+				}
+			})
+		}
+	}
+}
+
+func TestExecutionFieldDescriptions(t *testing.T) {
+	data, err := os.ReadFile("../../schema/config-v1.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource(schemaURL, doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		task, field, description string
+	}{
+		{"commandTask", "program", "Executable name or path."},
+		{"dockerExecTask", "program", "Executable name or path."},
+		{"commandTask", "args", "Literal arguments passed without shell interpretation by Cairn; defaults to no arguments."},
+		{"dockerExecTask", "args", "Literal arguments passed without shell interpretation by Cairn; defaults to no arguments."},
+		{"commandTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+		{"dockerExecTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+		{"shellTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+	} {
+		t.Run(tt.task+"/"+tt.field, func(t *testing.T) {
+			task, err := compiler.Compile(schemaURL + "#/$defs/" + tt.task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			property := task.Properties[tt.field]
+			if task.DraftVersion != 2020 || property == nil || property.Ref == nil {
+				t.Fatalf("draft=%d property=%+v", task.DraftVersion, property)
+			}
+			if property.Description != "" || property.Ref.Description != tt.description {
+				t.Fatalf("description=%q referenced=%q", property.Description, property.Ref.Description)
+			}
+			if tt.field == "program" && (property.Ref.Ref == nil || property.Ref.Ref.Description != "") {
+				t.Fatal("executable description must not modify the generic string schema")
+			}
+		})
+	}
+	shell, err := compiler.Compile(schemaURL + "#/$defs/shellTask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shell.Properties["shell"].Description; got != "Installed shell executable name or path; invoked with -c." {
+		t.Fatalf("shell description = %q", got)
+	}
+}
+
+func TestExecutionCleanupTasks(t *testing.T) {
+	schema := loadSchema(t)
+	for _, phase := range []string{"on_failure", "finally"} {
+		for _, tc := range []struct {
+			task  string
+			valid bool
+		}{
+			{`{type: command, program: echo, args: ["", "a b"], timeout_seconds: 1}`, true},
+			{`{type: shell, shell: sh, command: "true", timeout_seconds: 9223372036}`, true},
+			{`{type: command, program: echo, timeout_seconds: 0}`, false},
+			{`{type: shell, shell: sh, command: "true", timeout_seconds: null}`, false},
+			{`{type: docker_exec, container: db, program: /bin/true}`, false},
+		} {
+			t.Run(phase+" "+tc.task, func(t *testing.T) {
+				doc := baseDocument(t)
+				workflow(doc)[phase] = []any{yamlValue(t, tc.task)}
+				err := schema.Validate(doc)
+				if (err == nil) != tc.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tc.valid)
 				}
 			})
 		}

@@ -2,7 +2,7 @@ GO ?= go
 VERSION ?= dev
 GOVULNCHECK_VERSION := v1.9.0
 
-.PHONY: build fmt fmt-check vet test integration-test security check cross-build release release-check
+.PHONY: build fmt fmt-check vet test integration-test docker-integration-test security check cross-build release release-check
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/cairn ./cmd/cairn
@@ -23,6 +23,21 @@ integration-test:
 	@test -n "$(CAIRN_TEST_BORG)" || { echo "CAIRN_TEST_BORG must point to an executable Borg binary" >&2; exit 1; }
 	@test -x "$(CAIRN_TEST_BORG)" || { echo "CAIRN_TEST_BORG is not executable: $(CAIRN_TEST_BORG)" >&2; exit 1; }
 	CAIRN_TEST_BORG="$(CAIRN_TEST_BORG)" $(GO) test -race -count=1 -v -run '^(TestRealBorg|TestTUIRealBorg)' ./...
+
+docker-integration-test:
+	@test -n "$(CAIRN_TEST_BORG)" || { echo "CAIRN_TEST_BORG must point to an executable Borg binary" >&2; exit 1; }
+	@test -x "$(CAIRN_TEST_BORG)" || { echo "CAIRN_TEST_BORG is not executable: $(CAIRN_TEST_BORG)" >&2; exit 1; }
+	docker pull alpine:3.22
+	@set -e; output=$$(mktemp); trap 'rm -f "$$output"' EXIT; \
+	export CAIRN_TEST_BORG="$(CAIRN_TEST_BORG)" CAIRN_TEST_DOCKER=1; \
+	run_test() { \
+	  name=$$1; package=$$2; \
+	  if ! $(GO) test -race -count=1 -v -run "^$${name}$$" "$$package" > "$$output" 2>&1; then cat "$$output"; exit 1; fi; \
+	  cat "$$output"; \
+	  grep -q "^--- PASS: $${name} " "$$output" || { echo "$$name did not pass (missing or skipped)" >&2; exit 1; }; \
+	}; \
+	run_test TestRealBorgDockerPreparation ./internal/cli; \
+	run_test TestDockerExecRealContainer ./internal/workflow
 
 security:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
