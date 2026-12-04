@@ -15,6 +15,9 @@ import (
 
 func TestLifecycleAndUncertainCleanup(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
 	log := filepath.Join(dir, "log")
 	script := `#!/bin/sh
 echo "$*" >> "$TEST_LOG"
@@ -43,7 +46,7 @@ exit 2
 	secret := "private passphrase"
 	spec := Spec{Image: "cairn:test", Volume: "volume-test", ConfigID: id, Workflow: "job", IntentStore: store,
 		LocalRepository: dir,
-		Request:         Request{Args: []string{"create", "--", "/cairn-repository::test", "."}, Dir: "/cairn-volume", Access: borg.AccessOptions{Passphrase: &secret}}}
+		Request:         Request{Args: []string{"create", "--", dir + "::test", "."}, Dir: "/cairn-volume", Access: borg.AccessOptions{Passphrase: &secret}}}
 	result, err := Run(context.Background(), spec, &bytes.Buffer{})
 	if err != nil || result.Outcome != borg.Success {
 		t.Fatalf("run: %+v %v", result, err)
@@ -52,7 +55,7 @@ exit 2
 	if strings.Contains(string(data), secret) || !strings.Contains(string(data), "dst=/cairn-volume,readonly,volume-nocopy") {
 		t.Fatalf("unsafe docker arguments: %s", data)
 	}
-	if !strings.Contains(string(data), "dst=/cairn-repository") {
+	if !strings.Contains(string(data), "dst="+dir) {
 		t.Fatalf("missing repository mount: %s", data)
 	}
 	input, _ := os.ReadFile(filepath.Join(dir, "input"))
@@ -96,6 +99,25 @@ exit 2
 		t.Fatalf("confirmed removal should clear intent: %v", err)
 	}
 	t.Setenv("TEST_INSPECT", "0")
+	sshDir := filepath.Join(dir, ".ssh")
+	if err := os.Mkdir(sshDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	identity := filepath.Join(sshDir, "identity")
+	for _, path := range []string{identity, filepath.Join(sshDir, "known_hosts")} {
+		if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	spec.Request.Access = borg.AccessOptions{SSH: true, IdentityFile: identity, PassphraseFile: passfile}
+	result, err = Run(context.Background(), spec, &bytes.Buffer{})
+	if err != nil || result.Outcome != borg.Success {
+		t.Fatalf("SSH request: %+v %v", result, err)
+	}
+	input, _ = os.ReadFile(filepath.Join(dir, "input"))
+	if !bytes.Contains(input, []byte("/cairn-credentials/known_hosts")) || !bytes.Contains(input, []byte("/cairn-credentials/identity")) {
+		t.Fatalf("SSH access was not mapped: %s", input)
+	}
 	t.Setenv("TEST_RM", "1")
 	_, err = Run(context.Background(), spec, &bytes.Buffer{})
 	if err == nil || !errors.Is(err, borg.ErrProcessGroupNotStopped) {

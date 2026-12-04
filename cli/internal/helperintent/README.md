@@ -1,10 +1,9 @@
 # Docker volume helper: implementation boundary
 
-This package and `dockerhelper` are partial work on issue #193. Workflow and
-agent entry points check durable markers, but no workflow task starts a helper
-yet. Docker volume backups are not enabled.
+Workflow and agent entry points check durable markers, and the
+`docker_volume_backup` task starts a guarded helper.
 
-The proposed workflow task is `docker_volume_backup`, with `repository`,
+The workflow task is `docker_volume_backup`, with `repository`,
 `volume`, `image`, and the existing backup archive naming, exclusion and
 `lock_wait` options. It backs up the root of one named volume, mounted read-only
 at a fixed helper path. The host passes only the selected prepared backup
@@ -27,12 +26,5 @@ automatic retry or deletion. Use a persistent XDG state directory shared by all
 Cairn processes; runtime directories are not sufficiently durable.
 
 The helper lifecycle uses a Unix-socket daemon, sends the selected request over
-stdin, and retains the marker whenever removal cannot be confirmed. It
-deliberately rejects SSH until strict known-hosts and credential transport are
-implemented.
-
-Local repositories and passphrase files can be mounted by the helper boundary,
-but workflow preparation does not yet invoke it. Still required: an operator
-recovery procedure, SSH credential and known-hosts transport, Borg client-state
-handling, task/schema integration, and real Docker/Borg backup and restore
-tests. The current code does not enforce these.
+stdin, and retains the marker whenever removal cannot be confirmed. See
+`docs/docker-volume-backup.md` for access requirements and manual recovery.
