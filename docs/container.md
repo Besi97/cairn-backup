@@ -2,8 +2,14 @@
 
 The [Compose example](../deploy/compose/) runs the foreground scheduler as
 UID and GID `10001`, the default in both images. It needs neither privileged
-mode nor a Docker socket. The images include Borg 1.x and OpenSSH. The
-distroless image has no shell; invoke Cairn commands directly. Shell workflow
+mode nor a Docker socket. The images include Borg 1.x, OpenSSH, and the Docker
+CLI (without a daemon). Docker-aware commands need access to a compatible
+daemon explicitly configured by the operator. Access to a rootful Docker
+socket grants host-level control; access to a rootless daemon grants control
+over that daemon's user and resources. Only grant access to trusted workflows.
+The CLI alone does not make container paths available to the daemon: bind
+mount source paths are resolved on the daemon host, not inside Cairn.
+The distroless image has no shell; invoke Cairn commands directly. Shell workflow
 tasks require an explicitly selected installed shell and will not run in the
 distroless image unless one is supplied separately.
 

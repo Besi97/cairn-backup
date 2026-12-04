@@ -104,6 +104,7 @@ jobs:
           fi
           docker run --rm --network none --entrypoint /usr/bin/borg "$image" --version
           docker run --rm --network none --entrypoint /usr/bin/ssh "$image" -V
+          docker run --rm --network none --entrypoint /usr/bin/docker "$image" --version | grep -Eq '^Docker version 26\.1\.5\+dfsg1([, ]|$)'
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:

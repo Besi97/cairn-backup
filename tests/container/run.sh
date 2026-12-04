@@ -23,7 +23,7 @@ else
 fi
 docker build "$@" --build-arg "VERSION=$version" --target regular -t "$id-regular" .
 docker build "$@" --build-arg "VERSION=$version" --target distroless -t "$id-distroless" .
-docker build --build-arg "IMAGE=$id-regular" -f tests/container/server.Dockerfile -t "$id-server" .
+docker build "$@" --build-arg "IMAGE=$id-regular" -f tests/container/server.Dockerfile -t "$id-server" .
 docker network create "$network" >/dev/null
 docker volume create "$data" >/dev/null
 docker volume create "$source" >/dev/null
@@ -49,6 +49,7 @@ for variant in regular distroless; do
     test "$(docker run --rm --network none "$image" --version)" = "cairn $version"
     run --entrypoint borg "$image" --version
     run --entrypoint ssh "$image" -V
+    docker run --rm --network none --entrypoint docker "$image" --version | grep -Eq '^Docker version 26\.1\.5\+dfsg1([, ]|$)'
     run --entrypoint borg "$image" init --encryption=none "/data/$variant-local"
     run --entrypoint borg "$image" init --encryption=none "/data/$variant-remote"
     run "$image" backup --repository "/data/$variant-local" --archive-name local \
