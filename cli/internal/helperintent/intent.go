@@ -1,5 +1,4 @@
 // Package helperintent records container work that cannot inherit Cairn locks.
-// It is not yet connected to workflow execution.
 package helperintent
 
 import (
@@ -32,6 +31,46 @@ func OpenDefault() (*Store, error) {
 		state = filepath.Join(home, ".local", "state")
 	}
 	return Open(state)
+}
+
+// OpenExisting does not create state for workflows that do not launch helpers.
+// A nil store means no configured state location or no existing state tree.
+// All cooperating processes must keep the same environment across restarts.
+func OpenExisting() (*Store, error) {
+	state := os.Getenv("XDG_STATE_HOME")
+	if !filepath.IsAbs(state) {
+		home := os.Getenv("HOME")
+		if !filepath.IsAbs(home) {
+			return nil, nil
+		}
+		state = filepath.Join(home, ".local", "state")
+	}
+	base, err := os.Open(state)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer base.Close()
+	info, err := base.Stat()
+	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+		return nil, errors.New("helper state parent must be user-owned and not group/world writable")
+	}
+	fd, err := syscall.Openat(int(base.Fd()), "cairn-helper-intents", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if errors.Is(err, syscall.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	dir := os.NewFile(uintptr(fd), "cairn-helper-intents")
+	info, err = dir.Stat()
+	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
+		dir.Close()
+		return nil, errors.New("helper intent directory must be user-owned with mode 0700")
+	}
+	return &Store{dir: dir}, nil
 }
 
 // Open creates or opens a private directory under an absolute state directory.

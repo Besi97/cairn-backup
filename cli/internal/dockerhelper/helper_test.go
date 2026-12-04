@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
@@ -15,6 +17,7 @@ import (
 
 func TestLifecycleAndUncertainCleanup(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 	t.Setenv("HOME", dir)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
@@ -22,8 +25,8 @@ func TestLifecycleAndUncertainCleanup(t *testing.T) {
 	script := `#!/bin/sh
 echo "$*" >> "$TEST_LOG"
 case "$3" in
-  volume) exit 0 ;;
-  create) exit 0 ;;
+  volume) if [ "$TEST_BLOCK" = volume ]; then sleep 30; fi; exit 0 ;;
+  create) if [ "$TEST_BLOCK" = create ]; then sleep 30; fi; exit "${TEST_CREATE:-0}" ;;
   start) cat > "$TEST_INPUT"; exit "${TEST_START:-0}" ;;
   inspect) echo "exited ${TEST_EXIT:-0}"; exit "${TEST_INSPECT:-0}" ;;
   rm) exit "${TEST_RM:-0}" ;;
@@ -57,6 +60,9 @@ exit 2
 	}
 	if !strings.Contains(string(data), "dst="+dir) {
 		t.Fatalf("missing repository mount: %s", data)
+	}
+	if !strings.Contains(string(data), "dst=/cairn-state/keys,readonly") {
+		t.Fatal("Borg keys must be read-only")
 	}
 	input, _ := os.ReadFile(filepath.Join(dir, "input"))
 	if !bytes.Contains(input, []byte(secret)) {
@@ -128,7 +134,75 @@ exit 2
 	}
 }
 
+func TestAmbiguousCreateAndCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, block                           string
+		createFailure, interrupted, uncertain bool
+	}{
+		{"create failure", "", true, false, true},
+		{"inspect canceled", "volume", false, true, false},
+		{"create canceled", "create", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_BLOCK", tc.block)
+			if tc.createFailure {
+				t.Setenv("TEST_CREATE", "1")
+			}
+			script := "#!/bin/sh\ncase \"$3\" in volume|create) if [ \"$TEST_BLOCK\" = \"$3\" ]; then sleep 30; fi; if [ \"$3\" = create ]; then exit \"${TEST_CREATE:-0}\"; fi;; esac\n"
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := strings.Repeat("a", 64)
+			spec := Spec{Image: "image", Volume: "a", ConfigID: id, Workflow: "job", IntentStore: store,
+				Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			result, err := Run(ctx, spec, &bytes.Buffer{})
+			if err == nil || (result.Outcome == borg.Interrupted) != tc.interrupted {
+				t.Fatalf("result %+v: %v", result, err)
+			}
+			if tc.uncertain && !errors.Is(err, borg.ErrProcessGroupNotStopped) {
+				t.Fatalf("cleanup not blocked: %v", err)
+			}
+			if got := errors.Is(store.CheckConfig(id), helperintent.ErrUncertain); got != tc.uncertain {
+				t.Fatalf("marker uncertainty: %v", got)
+			}
+		})
+	}
+}
+
+func TestWarningRequiresPlainExit(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "exit 1")
+	err := cmd.Run()
+	if !warningExit(err) || warningExit(errors.Join(err, errors.New("lifecycle failure"))) {
+		t.Fatal("wrapped lifecycle error must not be a warning")
+	}
+}
+
+func TestRequireDaemonTrust(t *testing.T) {
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "")
+	spec := Spec{Image: "image", Volume: "a", IntentStore: &helperintent.Store{},
+		Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+	_, err := Run(context.Background(), spec, &bytes.Buffer{})
+	if err == nil || !strings.Contains(err.Error(), "TRUST_SHARED_PATHS") {
+		t.Fatalf("trust: %v", err)
+	}
+}
+
 func TestRejectHostCredentialMechanisms(t *testing.T) {
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 	t.Setenv("BORG_PASSPHRASE_FD", "3")
 	spec := Spec{Image: "cairn:test", Volume: "volume-test", IntentStore: &helperintent.Store{},
 		Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}

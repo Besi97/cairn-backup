@@ -90,13 +90,15 @@ func (a *Agent) Run(ctx context.Context, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer lock.Close()
-	intents, err := helperintent.OpenDefault()
+	intents, err := helperintent.OpenExisting()
 	if err != nil {
 		return err
 	}
-	defer intents.Close()
-	if err := intents.CheckConfig(identity.Digest()); err != nil {
-		return fmt.Errorf("agent helper safety check: %w", err)
+	if intents != nil {
+		defer intents.Close()
+		if err := intents.CheckConfig(identity.Digest()); err != nil {
+			return fmt.Errorf("agent helper safety check: %w", err)
+		}
 	}
 	workCtx, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -1,9 +1,17 @@
 # Back up a Docker named volume
 
-Run Cairn on the Docker host with access to its local Unix socket. The Docker
+Run Cairn on the Docker host with access to its local Unix socket. A Unix
+socket can be forwarded or mounted from another machine: it does **not** prove
+that Docker resolves bind paths on the same filesystem. Before enabling this
+feature, verify that the daemon is trusted and resolves every repository,
+credential, and client-state path to the same host files, then explicitly set
+`CAIRN_DOCKER_TRUST_SHARED_PATHS=1` for Cairn. Do not set it for a forwarded
+socket or an unverified Docker Desktop/remote daemon. The Docker
 CLI and the specified Cairn image must be available there. The helper runs with
 the host Cairn process's numeric UID and primary GID; that user must be able to
-read the volume and access the repository and credentials. Docker access is
+read the volume and access the repository and credentials. Supplementary groups
+are not passed to the container; grant access through the primary GID or UID.
+Docker access is
 privileged: only grant it to trusted users.
 
 ```yaml
@@ -28,11 +36,19 @@ workflows:
 Use an existing named volume and a Cairn image built with the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. The
+same stage may contain at most one Docker volume task; use separate stages.
 volume root is archived as `.`; no other workflow tasks are sent to the helper.
 The volume is mounted read-only, without stopping containers or making a
 staging copy. **This is not a snapshot:** concurrent writes can produce
 inconsistent files or application data. Arrange application-level quiescence
 separately if consistency requires it.
+
+Docker can automatically create a missing named volume during container
+creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
+atomically prevent deletion and recreation between inspection and creation.
+Do not remove, prune, or recreate the volume during backup. Without external
+coordination that race can produce an empty or wrong backup; this is an
+unresolved limitation, not a guarantee that the original volume was archived.
 
 Local repositories are mounted read-write. Passphrase files and SSH identity
 files are mounted read-only. SSH repositories require `identity_file` and the
@@ -43,6 +59,13 @@ Borg keys, security state and cache directories are mounted from the host,
 including explicit `BORG_KEYS_DIR`, `BORG_SECURITY_DIR`, and `BORG_CACHE_DIR`
 paths. All Cairn processes coordinating the same configuration must use the
 same persistent `XDG_STATE_HOME` (or home directory) and lock environment.
+Changing or unsetting that location can hide an existing intent. Non-Docker
+workflows without a configured state location retain their previous behavior,
+so they cannot discover markers left under a different environment.
+The image is trusted with the volume, passphrase, SSH identity and client state.
+The entire Borg keys directory is mounted **read-only**, not filtered by
+repository, so the image can read unrelated keys. Use a dedicated account and
+keys directory and a trusted, pinned image to limit exposure.
 
 ## Recovery after uncertain cleanup
 

@@ -200,7 +200,7 @@
       "properties": {
         "type": { "const": "docker_volume_backup" },
         "repository": { "$ref": "#/$defs/nonemptyString" },
-        "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]+$" },
+        "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
         "image": { "$ref": "#/$defs/nonemptyString" },
         "archive_prefix": { "$ref": "#/$defs/nonemptyString" },
         "archive_name": { "$ref": "#/$defs/nonemptyString" },
