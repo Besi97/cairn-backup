@@ -89,3 +89,33 @@ func TestRejectUnsafeInputsAndDirectory(t *testing.T) {
 		t.Fatal("accepted symlinked intent directory")
 	}
 }
+
+func TestOpenExistingDoesNotCreateState(t *testing.T) {
+	dir := t.TempDir()
+	state := filepath.Join(dir, "missing")
+	t.Setenv("XDG_STATE_HOME", state)
+	store, err := OpenExisting()
+	if err != nil || store != nil {
+		t.Fatalf("absent state: %v %v", store, err)
+	}
+	if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state created: %v", err)
+	}
+	created, err := OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	if _, err := created.Begin(id, "job", "cairn-test"); err != nil {
+		t.Fatal(err)
+	}
+	created.Close()
+	existing, err := OpenExisting()
+	if err != nil || existing == nil {
+		t.Fatalf("existing: %v", err)
+	}
+	defer existing.Close()
+	if !errors.Is(existing.CheckWorkflow(id, "job"), ErrUncertain) {
+		t.Fatal("lost prior marker")
+	}
+}

@@ -102,13 +102,26 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 		return failed, err
 	}
 	defer lock.Close()
-	intents, err := helperintent.OpenDefault()
+	var intents *helperintent.Store
+	hasDocker := false
+	for _, stage := range plan.Stages {
+		for _, task := range stage {
+			hasDocker = hasDocker || task.Docker != nil
+		}
+	}
+	if hasDocker {
+		intents, err = helperintent.OpenDefault()
+	} else {
+		intents, err = helperintent.OpenExisting()
+	}
 	if err != nil {
 		return failed, err
 	}
-	defer intents.Close()
-	if err := intents.CheckWorkflow(identity.Digest(), plan.Name); err != nil {
-		return failed, fmt.Errorf("workflow helper safety check: %w", err)
+	if intents != nil {
+		defer intents.Close()
+		if err := intents.CheckWorkflow(identity.Digest(), plan.Name); err != nil {
+			return failed, fmt.Errorf("workflow helper safety check: %w", err)
+		}
 	}
 	ctx = context.WithValue(ctx, helperContextKey{}, helperContext{intents, identity.Digest(), plan.Name})
 	files := []*os.File{lock}

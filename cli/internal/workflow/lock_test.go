@@ -93,3 +93,26 @@ func TestLockedWorkflowRequiresInheritance(t *testing.T) {
 	}
 	lock.Close()
 }
+
+func TestOrdinaryWorkflowWithoutPersistentState(t *testing.T) {
+	base := t.TempDir()
+	runtime := filepath.Join(base, "runtime")
+	if err := os.Mkdir(runtime, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_RUNTIME_DIR", runtime)
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("HOME", "")
+	path := filepath.Join(base, "config")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	id, err := runlock.Config(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := (Executor{}).RunLocked(t.Context(), id, Plan{Name: "ordinary"})
+	if err != nil || result.Outcome != borg.Success {
+		t.Fatalf("ordinary workflow: %+v %v", result, err)
+	}
+}

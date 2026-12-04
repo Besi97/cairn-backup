@@ -20,6 +20,7 @@ func TestDockerVolumeWorkflowDispatch(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
 	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 	t.Setenv("PATH", base+":"+os.Getenv("PATH"))
 	script := `#!/bin/sh
 case "$3" in
@@ -54,17 +55,67 @@ workflows:
 	}
 }
 
+func TestAmbiguousDockerCreateBlocksCleanup(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	t.Setenv("PATH", base+":"+os.Getenv("PATH"))
+	script := "#!/bin/sh\ncase \"$3\" in volume) exit 0;; create) exit 1;; esac\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(base, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "repo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(base, "cleanup-ran")
+	config := fmt.Sprintf(`version: 1
+repositories:
+  local: {location: ./repo}
+workflows:
+  backup:
+    finally:
+      - {type: command, program: touch, args: [%q]}
+    stages:
+      - tasks:
+          - {type: docker_volume_backup, repository: local, volume: a, image: cairn:test, archive_name: test}
+`, marker)
+	path := filepath.Join(base, "config.yaml")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostics bytes.Buffer
+	if code := Run(t.Context(), []string{"workflow", "run", "backup", "--config", path}, &out, &diagnostics, "test"); code == 0 {
+		t.Fatal("ambiguous creation succeeded")
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("cleanup ran: %v", err)
+	}
+	out.Reset()
+	diagnostics.Reset()
+	if code := Run(t.Context(), []string{"workflow", "run", "backup", "--config", path}, &out, &diagnostics, "test"); code == 0 || !strings.Contains(diagnostics.String(), "manual recovery required") {
+		t.Fatalf("marker did not block restart: %d %s", code, &diagnostics)
+	}
+}
+
 // Set CAIRN_DOCKER_TEST_IMAGE to a locally built image of this checkout.
 // The daemon and test process must share the host filesystem and Unix socket.
 func TestDockerVolumeBackupRestore(t *testing.T) {
 	image := os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
 	if image == "" {
+		if os.Getenv("CAIRN_DOCKER_TEST_REQUIRED") == "1" {
+			t.Fatal("CAIRN_DOCKER_TEST_IMAGE must be set in the Docker integration job")
+		}
 		t.Skip("set CAIRN_DOCKER_TEST_IMAGE for the local Docker/Borg integration test")
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host != "" && !strings.HasPrefix(host, "unix:///") {
-		t.Skip("integration test requires a local Unix-socket daemon")
+		t.Fatal("integration test requires a local Unix-socket daemon")
 	}
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	docker := func(args ...string) string {
@@ -124,4 +175,34 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	if got != "volume contents\n" {
 		t.Fatalf("restored: %q", got)
 	}
+	listing := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "find", "/data", "-mindepth", "1")
+	if listing != "/data/payload\n" {
+		t.Fatalf("restored paths: %q", listing)
+	}
+}
+
+// Docker can create a replacement after a successful inspect. This documents
+// why inspect alone cannot guarantee that a backup used the original volume.
+func TestDockerVolumeCreationRace(t *testing.T) {
+	image := os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
+	if image == "" {
+		if os.Getenv("CAIRN_DOCKER_TEST_REQUIRED") == "1" {
+			t.Fatal("missing Docker integration image")
+		}
+		t.Skip("set CAIRN_DOCKER_TEST_IMAGE for the Docker semantics test")
+	}
+	name := "cairn-193-race-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("docker", args...).CombinedOutput(); err != nil {
+			t.Fatalf("docker %v: %v: %s", args, err, out)
+		}
+	}
+	run("volume", "create", name)
+	t.Cleanup(func() { exec.Command("docker", "volume", "rm", name).Run() })
+	run("volume", "inspect", name)
+	run("volume", "rm", name)
+	run("create", "--name", name, "--mount", "type=volume,src="+name+",dst=/data,readonly,volume-nocopy", image)
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	run("volume", "inspect", name)
 }

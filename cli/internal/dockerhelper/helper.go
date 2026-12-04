@@ -82,7 +82,7 @@ type Spec struct {
 	IntentStore     *helperintent.Store
 }
 
-var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]+$`)
+var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // Run creates a named container, attaches to it, and confirms removal before
 // clearing the durable marker. Any ambiguous Docker error retains the marker.
@@ -94,6 +94,9 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	}
 	if spec.Request.Dir != "/cairn-volume" || len(spec.Request.Args) == 0 || spec.Request.Args[0] != "create" {
 		return failure, errors.New("invalid Docker helper backup")
+	}
+	if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+		return failure, errors.New("Docker helper requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths")
 	}
 	for _, key := range []string{"BORG_PASSPHRASE_FD", "BORG_PASSCOMMAND", "BORG_RSH", "BORG_KEY_FILE", "BORG_BASE_DIR", "SSH_AUTH_SOCK"} {
 		if _, present := os.LookupEnv(key); present {
@@ -204,7 +207,7 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 		if err != nil {
 			return failure, err
 		}
-		spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target})
+		spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: entry.key == "BORG_KEYS_DIR"})
 		spec.Request.Env[entry.key] = entry.target
 	}
 	host := os.Getenv("DOCKER_HOST")
@@ -238,20 +241,31 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	name := "cairn-helper-" + hex.EncodeToString(nameBytes)
 	intent, err := spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, name)
 	if err != nil {
+		if errors.Is(err, helperintent.ErrUncertain) {
+			return failure, errors.Join(err, borg.ErrProcessGroupNotStopped)
+		}
 		return failure, err
 	}
 	// Docker's volume mount would silently create a missing named volume.
 	inspect := exec.Command("docker", "--host", host, "volume", "inspect", spec.Volume)
 	inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
-		return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), intent.Clear())
+		clearErr := intent.Clear()
+		if borg.IsCancellation(err) {
+			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(err, clearErr)
+		}
+		return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), clearErr)
 	}
 	args = append(args, "--name", name, "--mount", "type=volume,src="+spec.Volume+",dst=/cairn-volume,readonly,volume-nocopy", spec.Image, "__docker-volume-helper")
 	create := exec.Command("docker", args...)
 	create.Stdout, create.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
 		// Docker may have created the container even if the client lost contact.
-		return failure, fmt.Errorf("create Docker helper (manual recovery required): %w", err)
+		err = errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped)
+		if borg.IsCancellation(err) {
+			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, err
+		}
+		return failure, err
 	}
 	start := exec.Command("docker", "--host", host, "start", "--attach", "--interactive", name)
 	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, diagnostics
@@ -293,10 +307,18 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 			return borg.Result{Outcome: borg.Success, ExitCode: 0}, nil
 		}
 	case 1:
-		var exit *exec.ExitError
-		if runErr == nil || errors.As(runErr, &exit) && exit.ExitCode() == 1 {
+		if warningExit(runErr) {
 			return borg.Result{Outcome: borg.Warning, ExitCode: 1}, nil
 		}
 	}
 	return borg.Result{Outcome: borg.Failure, ExitCode: code}, fmt.Errorf("Docker helper failed with exit code %d: %v", code, runErr)
+}
+
+// A lifecycle wrapper or joined error must never be reduced to a warning.
+func warningExit(err error) bool {
+	if err == nil {
+		return true
+	}
+	exit, ok := err.(*exec.ExitError)
+	return ok && exit.ExitCode() == 1
 }
