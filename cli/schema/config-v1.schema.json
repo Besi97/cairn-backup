@@ -38,15 +38,21 @@
       "type": "string",
       "minLength": 1
     },
+    "executableProgram": {
+      "$ref": "#/$defs/nonemptyString",
+      "description": "Executable name or path."
+    },
     "literalArgs": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": { "type": "string" },
+      "description": "Literal arguments passed without shell interpretation by Cairn; defaults to no arguments."
     },
     "commandTimeout": {
       "type": "integer",
       "minimum": 1,
       "maximum": 9223372036,
-      "default": 300
+      "default": 300,
+      "description": "Timeout in seconds; defaults to 300 (5 minutes)."
     },
     "lockWait": {
       "type": "integer",
@@ -143,7 +149,7 @@
       "properties": {
         "type": { "const": "docker_exec" },
         "container": { "$ref": "#/$defs/nonemptyString" },
-        "program": { "$ref": "#/$defs/nonemptyString" },
+        "program": { "$ref": "#/$defs/executableProgram" },
         "args": { "$ref": "#/$defs/literalArgs" },
         "timeout_seconds": { "$ref": "#/$defs/commandTimeout" }
       }
@@ -154,9 +160,9 @@
       "required": ["type", "program"],
       "properties": {
         "type": { "const": "command" },
-        "program": { "$ref": "#/$defs/nonemptyString", "description": "Executable name or path." },
-        "args": { "$ref": "#/$defs/literalArgs", "description": "Optional literal arguments, without shell interpretation; defaults to no arguments." },
-        "timeout_seconds": { "$ref": "#/$defs/commandTimeout", "description": "Command timeout in seconds; defaults to 300 (5 minutes)." }
+        "program": { "$ref": "#/$defs/executableProgram" },
+        "args": { "$ref": "#/$defs/literalArgs" },
+        "timeout_seconds": { "$ref": "#/$defs/commandTimeout" }
       }
     },
     "shellTask": {
@@ -167,7 +173,7 @@
         "type": { "const": "shell" },
         "shell": { "$ref": "#/$defs/nonemptyString", "description": "Installed shell executable name or path; invoked with -c." },
         "command": { "$ref": "#/$defs/nonemptyString", "description": "Trusted shell command string." },
-        "timeout_seconds": { "$ref": "#/$defs/commandTimeout", "description": "Timeout in seconds; defaults to 300 (5 minutes)." }
+        "timeout_seconds": { "$ref": "#/$defs/commandTimeout" }
       }
     },
     "recoveryCheckTask": {

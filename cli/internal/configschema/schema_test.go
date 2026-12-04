@@ -3,9 +3,12 @@
 package configschema
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"testing"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
 )
 
 func TestExample(t *testing.T) {
@@ -136,8 +139,12 @@ func TestInvalidTasks(t *testing.T) {
 		`{type: prune, repository: local, archive_prefix: documents, keep_daily: 7, retention: {}}`,
 		`{type: prune, repository: local, archive_prefix: documents, keep_quarterly: 1}`,
 		`{type: docker_exec, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: ""}`,
+		`{type: docker_exec, container: db, program: null}`,
 		`{type: docker_exec, container: db, program: /bin/true, shell: /bin/sh}`,
 		`{type: shell, shell: /bin/sh, command: "true", args: []}`,
+		`{type: command, program: ""}`,
+		`{type: command, program: 123}`,
 		`{type: command, program: /bin/true, container: db}`,
 	} {
 		t.Run(task, func(t *testing.T) {
@@ -256,6 +263,56 @@ func TestExecutionTaskFields(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestExecutionFieldDescriptions(t *testing.T) {
+	data, err := os.ReadFile("../../schema/config-v1.schema.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiler := jsonschema.NewCompiler()
+	if err := compiler.AddResource(schemaURL, doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		task, field, description string
+	}{
+		{"commandTask", "program", "Executable name or path."},
+		{"dockerExecTask", "program", "Executable name or path."},
+		{"commandTask", "args", "Literal arguments passed without shell interpretation by Cairn; defaults to no arguments."},
+		{"dockerExecTask", "args", "Literal arguments passed without shell interpretation by Cairn; defaults to no arguments."},
+		{"commandTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+		{"dockerExecTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+		{"shellTask", "timeout_seconds", "Timeout in seconds; defaults to 300 (5 minutes)."},
+	} {
+		t.Run(tt.task+"/"+tt.field, func(t *testing.T) {
+			task, err := compiler.Compile(schemaURL + "#/$defs/" + tt.task)
+			if err != nil {
+				t.Fatal(err)
+			}
+			property := task.Properties[tt.field]
+			if task.DraftVersion != 2020 || property == nil || property.Ref == nil {
+				t.Fatalf("draft=%d property=%+v", task.DraftVersion, property)
+			}
+			if property.Description != "" || property.Ref.Description != tt.description {
+				t.Fatalf("description=%q referenced=%q", property.Description, property.Ref.Description)
+			}
+			if tt.field == "program" && (property.Ref.Ref == nil || property.Ref.Ref.Description != "") {
+				t.Fatal("executable description must not modify the generic string schema")
+			}
+		})
+	}
+	shell, err := compiler.Compile(schemaURL + "#/$defs/shellTask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shell.Properties["shell"].Description; got != "Installed shell executable name or path; invoked with -c." {
+		t.Fatalf("shell description = %q", got)
 	}
 }
 
