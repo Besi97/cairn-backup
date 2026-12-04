@@ -260,7 +260,9 @@ The optional `finally` list accepts the same tasks and runs after normal executi
 and any `on_failure` tasks, regardless of their outcome.
 Each has its own timeout and runs after normal tasks have returned. Cancellation
 of the normal run does not cancel cleanup. The original outcome is retained and
-cleanup errors are reported separately. Cleanup is skipped if a normal process
+cleanup errors are reported separately. For manual runs, a cleanup error after
+success exits with code `2`; warnings, failures, and cancellation retain their
+usual exit codes. Cleanup is skipped if a normal process
 group cannot be confirmed stopped; remaining cleanup is also skipped if a cleanup
 process group cannot be confirmed stopped. Cleanup runs only after the workflow
 lock is acquired and execution is entered; cancellation or failure before that
