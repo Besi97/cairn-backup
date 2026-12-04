@@ -49,7 +49,8 @@ for variant in regular distroless; do
     test "$(docker run --rm --network none "$image" --version)" = "cairn $version"
     run --entrypoint borg "$image" --version
     run --entrypoint ssh "$image" -V
-    docker run --rm --network none --entrypoint docker "$image" --version | grep -Eq '^Docker version 26\.1\.5\+dfsg1([, ]|$)'
+    docker_version=$(docker run --rm --network none --entrypoint docker "$image" --version)
+    printf '%s\n' "$docker_version" | grep -Eq '^Docker version [0-9]+\.[0-9]+\.[0-9]+([+., -]|$)'
     run --entrypoint borg "$image" init --encryption=none "/data/$variant-local"
     run --entrypoint borg "$image" init --encryption=none "/data/$variant-remote"
     run "$image" backup --repository "/data/$variant-local" --archive-name local \

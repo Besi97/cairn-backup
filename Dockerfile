@@ -7,9 +7,8 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION}" -o /out/cairn ./cmd/cairn
 
 FROM debian:trixie-slim AS runtime
-ARG DOCKER_CLI_VERSION=26.1.5+dfsg1-9+deb13u1+b1
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends borgbackup openssh-client ca-certificates "docker-cli=${DOCKER_CLI_VERSION}" \
+    && apt-get install -y --no-install-recommends borgbackup openssh-client ca-certificates docker-cli \
     && rm -rf /var/lib/apt/lists/* \
     && borg --version | grep -Eq '^borg 1\.(2\.(8|9|[1-9][0-9]+)|[3-9]\.[0-9]+)([^0-9]|$)' \
     && useradd --uid 10001 --create-home cairn
