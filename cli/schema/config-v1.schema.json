@@ -38,6 +38,16 @@
       "type": "string",
       "minLength": 1
     },
+    "literalArgs": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "commandTimeout": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036,
+      "default": 300
+    },
     "lockWait": {
       "type": "integer",
       "minimum": 0,
@@ -134,8 +144,8 @@
         "type": { "const": "docker_exec" },
         "container": { "$ref": "#/$defs/nonemptyString" },
         "program": { "$ref": "#/$defs/nonemptyString" },
-        "args": { "type": "array", "items": { "type": "string" } },
-        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 9223372036, "default": 300 }
+        "args": { "$ref": "#/$defs/literalArgs" },
+        "timeout_seconds": { "$ref": "#/$defs/commandTimeout" }
       }
     },
     "commandTask": {
@@ -145,8 +155,8 @@
       "properties": {
         "type": { "const": "command" },
         "program": { "$ref": "#/$defs/nonemptyString", "description": "Executable name or path." },
-        "args": { "type": "array", "items": { "type": "string" }, "description": "Optional literal arguments, without shell interpretation; defaults to no arguments." },
-        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 9223372036, "default": 300, "description": "Command timeout in seconds; defaults to 300 (5 minutes)." }
+        "args": { "$ref": "#/$defs/literalArgs", "description": "Optional literal arguments, without shell interpretation; defaults to no arguments." },
+        "timeout_seconds": { "$ref": "#/$defs/commandTimeout", "description": "Command timeout in seconds; defaults to 300 (5 minutes)." }
       }
     },
     "shellTask": {
@@ -157,7 +167,7 @@
         "type": { "const": "shell" },
         "shell": { "$ref": "#/$defs/nonemptyString", "description": "Installed shell executable name or path; invoked with -c." },
         "command": { "$ref": "#/$defs/nonemptyString", "description": "Trusted shell command string." },
-        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 9223372036, "default": 300, "description": "Timeout in seconds; defaults to 300 (5 minutes)." }
+        "timeout_seconds": { "$ref": "#/$defs/commandTimeout", "description": "Timeout in seconds; defaults to 300 (5 minutes)." }
       }
     },
     "recoveryCheckTask": {

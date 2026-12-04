@@ -35,6 +35,9 @@ func TestValidTasks(t *testing.T) {
 		`{type: check, repository: local, verify_data: true, lock_wait: 0}`,
 		`{type: recovery_check, repository: local, archive_name: a, whole_archive: true, checks: [{kind: file_size, path: x, size: 0}]}`,
 		`{type: recovery_check, repository: local, archive_prefix: a, paths: [x], sample: {live_root: ., limit: 10000}}`,
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+		`{type: shell, shell: /bin/sh, command: "true"}`,
 	} {
 		t.Run(task, func(t *testing.T) {
 			if err := schema.Validate(taskDocument(t, task)); err != nil {
@@ -132,6 +135,10 @@ func TestInvalidTasks(t *testing.T) {
 		`{type: prune, repository: local, archive_prefix: documents, keep_daily: 7, archive_name: exact}`,
 		`{type: prune, repository: local, archive_prefix: documents, keep_daily: 7, retention: {}}`,
 		`{type: prune, repository: local, archive_prefix: documents, keep_quarterly: 1}`,
+		`{type: docker_exec, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true, shell: /bin/sh}`,
+		`{type: shell, shell: /bin/sh, command: "true", args: []}`,
+		`{type: command, program: /bin/true, container: db}`,
 	} {
 		t.Run(task, func(t *testing.T) {
 			if err := schema.Validate(taskDocument(t, task)); err == nil {
@@ -180,6 +187,97 @@ func TestTaskCommonFields(t *testing.T) {
 				stage(doc)["tasks"] = []any{value}
 				if err := schema.Validate(doc); err == nil {
 					t.Fatal("schema accepted invalid common field")
+				}
+			})
+		}
+	}
+}
+
+func TestExecutionTaskFields(t *testing.T) {
+	schema := loadSchema(t)
+	for _, task := range []string{
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+		`{type: shell, shell: /bin/sh, command: "true"}`,
+	} {
+		for _, tt := range []struct {
+			field string
+			valid bool
+		}{
+			{`timeout_seconds: 1`, true},
+			{`timeout_seconds: 9223372036`, true},
+			{`timeout_seconds: 0`, false},
+			{`timeout_seconds: -1`, false},
+			{`timeout_seconds: 9223372037`, false},
+			{`timeout_seconds: 1.5`, false},
+			{`timeout_seconds: null`, false},
+			{`timeout_seconds: "1"`, false},
+			{`lock_wait: 1`, false},
+		} {
+			t.Run(task+" "+tt.field, func(t *testing.T) {
+				value := yamlValue(t, task).(map[string]any)
+				for key, entry := range yamlValue(t, "{"+tt.field+"}").(map[string]any) {
+					value[key] = entry
+				}
+				doc := baseDocument(t)
+				stage(doc)["tasks"] = []any{value}
+				err := schema.Validate(doc)
+				if (err == nil) != tt.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tt.valid)
+				}
+			})
+		}
+	}
+	for _, task := range []string{
+		`{type: command, program: /bin/true}`,
+		`{type: docker_exec, container: db, program: /bin/true}`,
+	} {
+		for _, tt := range []struct {
+			field string
+			valid bool
+		}{
+			{`args: []`, true},
+			{`args: ["", "a b", "$(literal)"]`, true},
+			{`args: null`, false},
+			{`args: "a"`, false},
+			{`args: [1]`, false},
+			{`args: [null]`, false},
+		} {
+			t.Run(task+" "+tt.field, func(t *testing.T) {
+				value := yamlValue(t, task).(map[string]any)
+				for key, entry := range yamlValue(t, "{"+tt.field+"}").(map[string]any) {
+					value[key] = entry
+				}
+				doc := baseDocument(t)
+				stage(doc)["tasks"] = []any{value}
+				err := schema.Validate(doc)
+				if (err == nil) != tt.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tt.valid)
+				}
+			})
+		}
+	}
+}
+
+func TestExecutionCleanupTasks(t *testing.T) {
+	schema := loadSchema(t)
+	for _, phase := range []string{"on_failure", "finally"} {
+		for _, tc := range []struct {
+			task  string
+			valid bool
+		}{
+			{`{type: command, program: echo, args: ["", "a b"], timeout_seconds: 1}`, true},
+			{`{type: shell, shell: sh, command: "true", timeout_seconds: 9223372036}`, true},
+			{`{type: command, program: echo, timeout_seconds: 0}`, false},
+			{`{type: shell, shell: sh, command: "true", timeout_seconds: null}`, false},
+			{`{type: docker_exec, container: db, program: /bin/true}`, false},
+		} {
+			t.Run(phase+" "+tc.task, func(t *testing.T) {
+				doc := baseDocument(t)
+				workflow(doc)[phase] = []any{yamlValue(t, tc.task)}
+				err := schema.Validate(doc)
+				if (err == nil) != tc.valid {
+					t.Fatalf("validation error = %v, want valid %v", err, tc.valid)
 				}
 			})
 		}

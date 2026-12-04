@@ -97,8 +97,4 @@ jobs:
       - name: Test Docker preparation and restore
         env:
           CAIRN_TEST_BORG: ${{ runner.temp }}/borg
-          CAIRN_TEST_DOCKER: "1"
-        run: |
-          docker pull alpine:3.22
-          go test -count=1 -v -run '^TestRealBorgDockerPreparation$' ./internal/cli
-          go test -count=1 -v -run '^TestDockerExecRealContainer$' ./internal/workflow
+        run: make docker-integration-test
