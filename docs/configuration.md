@@ -223,6 +223,44 @@ code: anyone able to change it can run arbitrary programs as Cairn, including
 through scheduled workflows. Restrict write access and review configuration before
 running it. Containers may not include the executable.
 
+### Docker container preparation
+
+`docker_exec` runs an executable in one explicitly named running container using
+the Docker CLI and its configured daemon/context. It requires an installed
+`docker` client and access to that daemon; Cairn's images do not necessarily
+include the client. Docker daemon access grants extensive host control. Arguments
+are literal: no shell, redirection, or interpolation is performed.
+
+For example, if PostgreSQL's `/dumps` is a bind mount also accessible to Cairn at
+`/srv/postgres-dumps`:
+
+```yaml
+stages:
+  - tasks:
+      - type: docker_exec
+        container: postgres
+        program: pg_dump
+        args: ["-U", "backup", "-Fc", "-f", "/dumps/app.dump", "app"]
+        timeout_seconds: 600
+  - tasks:
+      - type: backup
+        repository: local
+        archive_prefix: postgres
+        source_root: /srv/postgres-dumps
+        sources: [app.dump]
+```
+
+Configure PostgreSQL authentication separately, restrict access to the dump, and
+ensure the bind mount and permissions are correct on the Docker daemon host.
+Named Docker volumes are not directly backed up by this task. Use separate
+stages: tasks in the same stage run concurrently. Failure, timeout or
+cancellation prevents later stages, but cancelling the local Docker client
+does **not** guarantee that the exec process stopped in the container. It may
+still write the dump, including while cleanup runs or a later workflow starts.
+Check and stop it safely before retrying or using that output. The default
+timeout is 300 seconds. Output and arguments have the same sensitivity as
+executable commands; do not put secrets there.
+
 ### Shell commands
 
 ```yaml

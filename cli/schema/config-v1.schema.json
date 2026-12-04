@@ -122,8 +122,21 @@
         { "$ref": "#/$defs/checkTask" },
         { "$ref": "#/$defs/recoveryCheckTask" },
         { "$ref": "#/$defs/commandTask" },
+        { "$ref": "#/$defs/dockerExecTask" },
         { "$ref": "#/$defs/shellTask" }
       ]
+    },
+    "dockerExecTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "container", "program"],
+      "properties": {
+        "type": { "const": "docker_exec" },
+        "container": { "$ref": "#/$defs/nonemptyString" },
+        "program": { "$ref": "#/$defs/nonemptyString" },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 9223372036, "default": 300 }
+      }
     },
     "commandTask": {
       "type": "object",
