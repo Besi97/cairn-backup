@@ -196,7 +196,12 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 						task.Sample.LiveRoot = resolved
 					}
 				}
-				if task.Type == "backup" {
+				if task.Type == "backup" || task.Type == "docker_volume_backup" {
+					if task.Type == "docker_volume_backup" {
+						if strings.ContainsAny(task.Image, "\x00\n") || strings.HasPrefix(task.Image, "-") {
+							return fail(append(fields, "image"), "invalid Docker image")
+						}
+					}
 					root := task.SourceRoot
 					if root == "" {
 						root = "."
@@ -208,7 +213,9 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 					if err != nil {
 						return fail(append(fields, "source_root"), err.Error())
 					}
-					task.SourceRoot = resolved
+					if task.Type == "backup" {
+						task.SourceRoot = resolved
+					}
 					// Do not interpret placeholders or impose an identifier
 					// alphabet. Expanded naming/collision checks belong to Borg.
 					for _, entry := range []struct{ field, value string }{

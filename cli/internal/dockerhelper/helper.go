@@ -29,6 +29,7 @@ type Request struct {
 	Args   []string
 	Dir    string
 	Access borg.AccessOptions
+	Env    map[string]string
 }
 
 // RunInside runs a single request. Nothing from the host environment or another
@@ -47,7 +48,7 @@ func RunInside(ctx context.Context, input io.Reader, diagnostics io.Writer) int 
 		return 2
 	}
 	result, err := (borg.Runner{}).Run(ctx, borg.Request{
-		Args: request.Args, Dir: request.Dir, Access: request.Access, Diagnostics: diagnostics,
+		Args: request.Args, Dir: request.Dir, Access: request.Access, Env: request.Env, Diagnostics: diagnostics,
 	})
 	if err != nil {
 		fmt.Fprintln(diagnostics, "helper backup failed:", err)
@@ -73,8 +74,8 @@ type Mount struct {
 // Run returns; its marker is persisted before Docker is contacted.
 type Spec struct {
 	Image, Volume, ConfigID, Workflow string
-	// LocalRepository is mounted read-write at /cairn-repository. The caller
-	// prepares the Borg request with that container path, not the host path.
+	// LocalRepository is mounted at its host path, preserving Borg's recorded
+	// repository location and relocation checks.
 	LocalRepository string
 	Request         Request
 	Mounts          []Mount
@@ -94,18 +95,40 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	if spec.Request.Dir != "/cairn-volume" || len(spec.Request.Args) == 0 || spec.Request.Args[0] != "create" {
 		return failure, errors.New("invalid Docker helper backup")
 	}
-	for _, key := range []string{"BORG_PASSPHRASE_FD", "BORG_PASSCOMMAND", "BORG_RSH", "BORG_KEYS_DIR", "BORG_SECURITY_DIR", "BORG_KEY_FILE", "SSH_AUTH_SOCK"} {
+	for _, key := range []string{"BORG_PASSPHRASE_FD", "BORG_PASSCOMMAND", "BORG_RSH", "BORG_KEY_FILE", "BORG_BASE_DIR", "SSH_AUTH_SOCK"} {
 		if _, present := os.LookupEnv(key); present {
 			return failure, fmt.Errorf("Docker helper cannot inherit %s", key)
 		}
 	}
-	if _, present := os.LookupEnv("BORG_PASSPHRASE"); present && spec.Request.Access.Passphrase == nil && spec.Request.Access.PassphraseFile == "" {
-		return failure, errors.New("Docker helper cannot inherit BORG_PASSPHRASE without explicit transport")
+	if value, present := os.LookupEnv("BORG_PASSPHRASE"); present && spec.Request.Access.Passphrase == nil && spec.Request.Access.PassphraseFile == "" {
+		spec.Request.Access.Passphrase = &value
 	}
 	if spec.Request.Access.SSH {
-		return failure, errors.New("Docker helper SSH credential and known-hosts transport is not implemented")
-	}
-	if spec.Request.Access.IdentityFile != "" {
+		if spec.Request.Access.IdentityFile == "" {
+			return failure, errors.New("Docker helper SSH requires an explicit identity_file")
+		}
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return failure, errors.New("cannot resolve SSH known-hosts file")
+		}
+		for _, entry := range []struct{ source, target string }{
+			{spec.Request.Access.IdentityFile, "/cairn-credentials/identity"},
+			{filepath.Join(home, ".ssh", "known_hosts"), "/cairn-credentials/known_hosts"},
+			{"/etc/passwd", "/etc/passwd"},
+		} {
+			path, err := filepath.EvalSymlinks(entry.source)
+			if err != nil {
+				return failure, fmt.Errorf("resolve SSH access file: %w", err)
+			}
+			info, err := os.Stat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				return failure, errors.New("SSH access file must be regular")
+			}
+			spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: true})
+		}
+		spec.Request.Access.IdentityFile = "/cairn-credentials/identity"
+		spec.Request.Access.KnownHostsFile = "/cairn-credentials/known_hosts"
+	} else if spec.Request.Access.IdentityFile != "" {
 		return failure, errors.New("identity file requires SSH support")
 	}
 	if spec.Request.Access.Passphrase != nil && spec.Request.Access.PassphraseFile != "" {
@@ -124,12 +147,12 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 			return failure, errors.New("local repository must be a directory")
 		}
 		for _, mount := range spec.Mounts {
-			if mount.Destination == "/cairn-repository" || strings.HasPrefix(mount.Destination, "/cairn-repository/") {
+			if mount.Destination == spec.LocalRepository || strings.HasPrefix(mount.Destination, spec.LocalRepository+"/") {
 				return failure, errors.New("reserved helper repository mount")
 			}
 		}
 		spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
-			Source: resolved, Destination: "/cairn-repository",
+			Source: resolved, Destination: spec.LocalRepository,
 		})
 	}
 	if path := spec.Request.Access.PassphraseFile; path != "" {
@@ -144,15 +167,45 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 		if err != nil || !info.Mode().IsRegular() {
 			return failure, errors.New("passphrase file must be a regular file")
 		}
-		for _, mount := range spec.Mounts {
-			if mount.Destination == "/cairn-credentials" || strings.HasPrefix(mount.Destination, "/cairn-credentials/") {
-				return failure, errors.New("reserved helper credential mount")
-			}
-		}
 		spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
 			Source: resolved, Destination: "/cairn-credentials/passphrase", ReadOnly: true,
 		})
 		spec.Request.Access.PassphraseFile = "/cairn-credentials/passphrase"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return failure, errors.New("cannot resolve Borg client state")
+	}
+	configHome := os.Getenv("XDG_CONFIG_HOME")
+	if !filepath.IsAbs(configHome) {
+		configHome = filepath.Join(home, ".config")
+	}
+	cacheHome := os.Getenv("XDG_CACHE_HOME")
+	if !filepath.IsAbs(cacheHome) {
+		cacheHome = filepath.Join(home, ".cache")
+	}
+	spec.Request.Env = make(map[string]string)
+	for _, entry := range []struct{ key, fallback, target string }{
+		{"BORG_KEYS_DIR", filepath.Join(configHome, "borg", "keys"), "/cairn-state/keys"},
+		{"BORG_SECURITY_DIR", filepath.Join(configHome, "borg", "security"), "/cairn-state/security"},
+		{"BORG_CACHE_DIR", filepath.Join(cacheHome, "borg"), "/cairn-state/cache"},
+	} {
+		path := os.Getenv(entry.key)
+		if path == "" {
+			path = entry.fallback
+		}
+		if !filepath.IsAbs(path) {
+			return failure, fmt.Errorf("%s must be absolute", entry.key)
+		}
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return failure, fmt.Errorf("prepare Borg client state: %w", err)
+		}
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return failure, err
+		}
+		spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target})
+		spec.Request.Env[entry.key] = entry.target
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {

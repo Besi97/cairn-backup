@@ -117,6 +117,7 @@
     "task": {
       "oneOf": [
         { "$ref": "#/$defs/backupTask" },
+        { "$ref": "#/$defs/dockerVolumeBackupTask" },
         { "$ref": "#/$defs/pruneTask" },
         { "$ref": "#/$defs/compactTask" },
         { "$ref": "#/$defs/checkTask" },
@@ -191,6 +192,22 @@
         { "properties": { "kind": { "const": "file_sha256" } }, "required": ["sha256"], "not": { "anyOf": [{"required":["type"]},{"required":["size"]},{"required":["bytes"]},{"required":["count"]}] } }
       ],
       "additionalProperties": false
+    },
+    "dockerVolumeBackupTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "repository", "volume", "image"],
+      "properties": {
+        "type": { "const": "docker_volume_backup" },
+        "repository": { "$ref": "#/$defs/nonemptyString" },
+        "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]+$" },
+        "image": { "$ref": "#/$defs/nonemptyString" },
+        "archive_prefix": { "$ref": "#/$defs/nonemptyString" },
+        "archive_name": { "$ref": "#/$defs/nonemptyString" },
+        "exclude": { "type": "array", "items": { "type": "string" } },
+        "lock_wait": { "$ref": "#/$defs/lockWait" }
+      },
+      "oneOf": [{ "required": ["archive_prefix"] }, { "required": ["archive_name"] }]
     },
     "backupTask": {
       "title": "Backup task",

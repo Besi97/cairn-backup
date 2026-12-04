@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/backup"
@@ -14,6 +15,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/check"
 	"github.com/Besi97/cairn-backup/cli/internal/compact"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/prune"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/assertions"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/drill"
@@ -36,6 +38,7 @@ type Task struct {
 	Request    borg.Request
 	Drill      *drill.Options
 	Command    *Command
+	Docker     *dockerhelper.Spec
 }
 
 type Command struct {
@@ -115,6 +118,28 @@ func prepareCommand(task config.Task, directory string) (Task, error) {
 func prepareTask(task config.Task, repository config.Repository, directory string, now time.Time) (Task, error) {
 	result := Task{Type: task.Type, Repository: task.Repository}
 	switch task.Type {
+	case "docker_volume_backup":
+		repo, err := borg.PrepareRepository(borg.RepositoryOptions{Repository: repository.Location, IdentityFile: repository.IdentityFile}, directory)
+		if err != nil {
+			return Task{}, err
+		}
+		location := repo.Location
+		local := ""
+		if !repo.Access.SSH {
+			local = strings.TrimPrefix(location, "file://")
+		}
+		prepared, err := backup.Prepare(backup.Options{
+			Repository: location, ArchivePrefix: task.ArchivePrefix, ArchiveName: task.ArchiveName,
+			SourceRoot: "/cairn-volume", Sources: []string{"."}, Excludes: task.Exclude, LockWait: task.LockWait,
+			PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile,
+		}, directory, now)
+		if err != nil {
+			return Task{}, err
+		}
+		prepared.Request.Access.Passphrase = repository.Passphrase
+		result.Docker = &dockerhelper.Spec{Image: task.Image, Volume: task.Volume, LocalRepository: local,
+			Request: dockerhelper.Request{Args: prepared.Request.Args, Dir: "/cairn-volume", Access: prepared.Request.Access}}
+		result.Scope = "archive template: " + prepared.Archive + "; live Docker volume (not a snapshot)"
 	case "recovery_check":
 		repo, err := borg.PrepareRepository(borg.RepositoryOptions{Repository: repository.Location, PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile}, directory)
 		if err != nil {

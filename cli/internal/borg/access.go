@@ -20,6 +20,7 @@ type AccessOptions struct {
 	Passphrase     *string
 	PassphraseFile string
 	IdentityFile   string
+	KnownHostsFile string
 	SSH            bool
 }
 
@@ -109,6 +110,9 @@ func prepareAccess(options AccessOptions, env []string) (a preparedAccess, err e
 	}
 	if options.SSH {
 		a.rsh = "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes"
+		if options.KnownHostsFile != "" {
+			a.rsh += " -F /dev/null -oGlobalKnownHostsFile=/dev/null -oIdentitiesOnly=yes -oUserKnownHostsFile='" + strings.ReplaceAll(options.KnownHostsFile, "'", "'\"'\"'") + "'"
+		}
 		if options.IdentityFile != "" {
 			path, pathErr := filepath.Abs(options.IdentityFile)
 			if pathErr != nil {
