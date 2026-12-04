@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 )
 
 func writeWorkflowConfig(t *testing.T, text string) string {
@@ -39,9 +40,17 @@ workflows:
           - {type: compact, repository: local}
 `
 
-func TestFinallyFailureReportsWithoutChangingSuccessfulExit(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	path := writeWorkflowConfig(t, `version: 1
+func TestFinallyExitStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name, command string
+		code          int
+	}{
+		{"success", "exit 0", 0},
+		{"cleanup failure", "exit 7", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			path := writeWorkflowConfig(t, `version: 1
 repositories: {}
 workflows:
   manual:
@@ -49,12 +58,78 @@ workflows:
       - tasks:
           - {type: command, program: /bin/true}
     finally:
+      - {type: shell, shell: /bin/sh, command: "`+tc.command+`"}
+`)
+			var stdout, stderr bytes.Buffer
+			var events []lifecycle.Event
+			ctx := lifecycle.WithObserver(t.Context(), func(event lifecycle.Event) error {
+				events = append(events, event)
+				return nil
+			})
+			code := Run(ctx, []string{"workflow", "run", "manual", "--config", path}, &stdout, &stderr, "test")
+			if code != tc.code || !strings.Contains(stdout.String(), "completed") ||
+				strings.Contains(stderr.String(), "finally task 1") != (tc.code != 0) {
+				t.Fatalf("code=%d out=%s err=%s", code, &stdout, &stderr)
+			}
+			var runOutcome, cleanupOutcome lifecycle.Outcome
+			for _, event := range events {
+				switch event.Kind {
+				case lifecycle.RunFinished:
+					runOutcome = event.Outcome
+				case lifecycle.CleanupFinished:
+					cleanupOutcome = event.Outcome
+				}
+			}
+			wantCleanup := lifecycle.Success
+			if tc.code != 0 {
+				wantCleanup = lifecycle.Failure
+			}
+			if runOutcome != lifecycle.Success || cleanupOutcome != wantCleanup {
+				t.Fatalf("run outcome=%v cleanup outcome=%v", runOutcome, cleanupOutcome)
+			}
+		})
+	}
+}
+
+func TestFinallyFailurePreservesWorkflowExit(t *testing.T) {
+	for _, tc := range []struct {
+		exit, outcome string
+		code          int
+	}{{"1", "completed with warnings", 1}, {"2", "failed", 2}} {
+		t.Run(tc.exit, func(t *testing.T) {
+			fakeBorgEnvironment(t)
+			t.Setenv("XDG_STATE_HOME", t.TempDir())
+			t.Setenv("FAKE_EXIT", tc.exit)
+			path := writeWorkflowConfig(t, workflowConfig+`    finally:
       - {type: shell, shell: /bin/sh, command: "exit 7"}
 `)
+			var stdout, stderr bytes.Buffer
+			code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path}, &stdout, &stderr, "test")
+			if code != tc.code || !strings.Contains(stdout.String(), tc.outcome) || !strings.Contains(stderr.String(), "finally task 1") {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+			}
+		})
+	}
+}
+
+func TestFinallyFailurePreservesCancellationExit(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	path := writeWorkflowConfig(t, `version: 1
+repositories: {}
+workflows:
+  manual:
+    stages:
+      - tasks: [{type: shell, shell: /bin/sh, command: "echo READY; sleep 30"}]
+    finally:
+      - {type: shell, shell: /bin/sh, command: "exit 7"}
+`)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	var stdout, stderr bytes.Buffer
-	code := Run(t.Context(), []string{"workflow", "run", "manual", "--config", path}, &stdout, &stderr, "test")
-	if code != 0 || !strings.Contains(stdout.String(), "completed") || !strings.Contains(stderr.String(), "finally task 1") {
-		t.Fatalf("code=%d out=%s err=%s", code, &stdout, &stderr)
+	code := Run(ctx, []string{"workflow", "run", "manual", "--config", path},
+		cancelOnText{&stdout, "READY", func() { cancel(cancellation.Signal(syscall.SIGINT)) }}, &stderr, "test")
+	if code != 130 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "finally task 1") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 	}
 }
 

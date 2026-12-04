@@ -94,6 +94,9 @@ func newWorkflowCommand() *cobra.Command {
 			case borg.Interrupted:
 				outcome = "interrupted"
 			}
+			if code == exitSuccess && runErr != nil {
+				code = exitFailure
+			}
 			skipped := ""
 			if remaining := len(plan.Stages) - len(result.Stages); remaining > 0 {
 				skipped = fmt.Sprintf("; %d later stage(s) not started", remaining)
