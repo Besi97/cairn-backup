@@ -151,11 +151,12 @@ func (w *failAfterFirstWrite) Write(p []byte) (int, error) {
 
 func TestTaskOutputFailurePreservesCancellation(t *testing.T) {
 	for _, failure := range []string{"diagnostic write", "diagnostic flush", "completion"} {
-		for _, canceled := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/canceled=%t", failure, canceled), func(t *testing.T) {
+		for _, mode := range []string{"success", "cancellation", "child signal", "child signal then cancellation"} {
+			t.Run(fmt.Sprintf("%s/%s", failure, mode), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				writeErr := errors.New("output failed")
+				signalErr := errors.New("child signaled")
 				var stdout, stderr io.Writer = io.Discard, io.Discard
 				if failure == "completion" {
 					stdout = brokenOutput{writeErr}
@@ -172,9 +173,15 @@ func TestTaskOutputFailurePreservesCancellation(t *testing.T) {
 					} else if failure == "diagnostic flush" {
 						fmt.Fprint(req.Diagnostics, "diagnostic")
 					}
-					if canceled {
+					switch mode {
+					case "cancellation":
 						cancel()
 						return borg.Result{Outcome: borg.Interrupted, Signal: 15}, ctx.Err()
+					case "child signal", "child signal then cancellation":
+						if mode == "child signal then cancellation" {
+							cancel()
+						}
+						return borg.Result{Outcome: borg.Interrupted, Signal: 9}, signalErr
 					}
 					return borg.Result{Outcome: borg.Success}, nil
 				})
@@ -185,7 +192,7 @@ func TestTaskOutputFailurePreservesCancellation(t *testing.T) {
 					t.Fatalf("missing output error: result=%+v err=%v", result, err)
 				}
 				var secondary *borg.SecondaryError
-				if canceled {
+				if mode == "cancellation" {
 					if result.Outcome != borg.Interrupted || task.Result.Outcome != borg.Interrupted ||
 						task.Result.Signal != 15 || !errors.Is(err, context.Canceled) ||
 						!errors.As(task.Err, &secondary) || !errors.Is(secondary, writeErr) ||
@@ -198,6 +205,10 @@ func TestTaskOutputFailurePreservesCancellation(t *testing.T) {
 				} else if result.Outcome != borg.Failure || task.Result.Outcome != borg.Failure ||
 					errors.As(task.Err, &secondary) {
 					t.Fatalf("output failure lost: result=%+v err=%v", result, err)
+				}
+				if strings.HasPrefix(mode, "child signal") &&
+					(task.Result.Signal != 9 || !errors.Is(err, signalErr)) {
+					t.Fatalf("child signal lost: result=%+v err=%v", result, err)
 				}
 			})
 		}
