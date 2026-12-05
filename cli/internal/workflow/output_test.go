@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -132,5 +133,73 @@ func TestCancellationPreservedWhenPresentationFails(t *testing.T) {
 	if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) ||
 		!errors.Is(err, writeErr) || !errors.As(err, &secondary) {
 		t.Fatalf("result=%+v err=%v", result, err)
+	}
+}
+
+type failAfterFirstWrite struct {
+	err    error
+	writes int
+}
+
+func (w *failAfterFirstWrite) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == 1 {
+		return len(p), nil
+	}
+	return 0, w.err
+}
+
+func TestTaskOutputFailurePreservesCancellation(t *testing.T) {
+	for _, failure := range []string{"diagnostic write", "diagnostic flush", "completion"} {
+		for _, canceled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/canceled=%t", failure, canceled), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				writeErr := errors.New("output failed")
+				var stdout, stderr io.Writer = io.Discard, io.Discard
+				if failure == "completion" {
+					stdout = brokenOutput{writeErr}
+				} else {
+					stderr = &failAfterFirstWrite{err: writeErr}
+				}
+				var completion bytes.Buffer
+				if failure != "completion" {
+					stdout = &completion
+				}
+				runner := runnerFunc(func(ctx context.Context, req borg.Request) (borg.Result, error) {
+					if failure == "diagnostic write" {
+						fmt.Fprintln(req.Diagnostics, "diagnostic")
+					} else if failure == "diagnostic flush" {
+						fmt.Fprint(req.Diagnostics, "diagnostic")
+					}
+					if canceled {
+						cancel()
+						return borg.Result{Outcome: borg.Interrupted, Signal: 15}, ctx.Err()
+					}
+					return borg.Result{Outcome: borg.Success}, nil
+				})
+				result, err := (Executor{Runner: runner, Stdout: stdout, Stderr: stderr}).Run(ctx,
+					Plan{Name: "manual", Stages: [][]Task{{{Type: "backup", Scope: "scope"}}}})
+				task := result.Stages[0][0]
+				if !errors.Is(err, writeErr) || !errors.Is(task.Err, writeErr) {
+					t.Fatalf("missing output error: result=%+v err=%v", result, err)
+				}
+				var secondary *borg.SecondaryError
+				if canceled {
+					if result.Outcome != borg.Interrupted || task.Result.Outcome != borg.Interrupted ||
+						task.Result.Signal != 15 || !errors.Is(err, context.Canceled) ||
+						!errors.As(task.Err, &secondary) || !errors.Is(secondary, writeErr) ||
+						result.Tasks.Interrupted != 1 {
+						t.Fatalf("cancellation lost: result=%+v err=%v", result, err)
+					}
+					if failure != "completion" && !strings.Contains(completion.String(), "interrupted (signal 15)") {
+						t.Fatalf("missing interruption completion: %q", completion.String())
+					}
+				} else if result.Outcome != borg.Failure || task.Result.Outcome != borg.Failure ||
+					errors.As(task.Err, &secondary) {
+					t.Fatalf("output failure lost: result=%+v err=%v", result, err)
+				}
+			})
+		}
 	}
 }

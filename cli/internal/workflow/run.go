@@ -343,7 +343,11 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	outputErr := diagnostics.Flush()
 	output.FinishTask(id)
 	if outputErr = errors.Join(outputErr, output.Err()); outputErr != nil {
-		result.Outcome = borg.Failure
+		if result.Outcome == borg.Interrupted {
+			outputErr = &borg.SecondaryError{Err: outputErr}
+		} else {
+			result.Outcome = borg.Failure
+		}
 		err = errors.Join(err, outputErr)
 	}
 	outcome := "failed"
@@ -360,7 +364,11 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	}
 	writer := output.Writer(true, label)
 	if _, outputErr := fmt.Fprintln(writer, outcome); outputErr != nil {
-		result.Outcome = borg.Failure
+		if result.Outcome == borg.Interrupted {
+			outputErr = &borg.SecondaryError{Err: outputErr}
+		} else {
+			result.Outcome = borg.Failure
+		}
 		err = errors.Join(err, outputErr)
 	}
 	return TaskResult{Result: result, Err: err, Recovery: recovery}
