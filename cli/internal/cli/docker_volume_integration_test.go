@@ -170,7 +170,9 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code != 0 {
 		t.Fatalf("workflow exit %d: %s %s", code, &stdout, &stderr)
 	}
-	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--mount", "type=volume,src="+restored+",dst=/restore", "--workdir", "/restore", "--entrypoint", "borg", image, "extract", "/repo::test")
+	// The archived volume root is root-owned. Restore as root so Borg can
+	// recreate its ownership and mode before extracting the payload.
+	docker("run", "--rm", "--user", "0:0", "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--mount", "type=volume,src="+restored+",dst=/restore", "--workdir", "/restore", "--entrypoint", "borg", image, "extract", "/repo::test")
 	got := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "cat", "/data/payload")
 	if got != "volume contents\n" {
 		t.Fatalf("restored: %q", got)

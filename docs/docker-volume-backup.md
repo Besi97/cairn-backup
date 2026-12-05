@@ -37,7 +37,7 @@ Use an existing named volume and a Cairn image built with the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. The
 same stage may contain at most one Docker volume task; use separate stages.
-volume root is archived as `.`; no other workflow tasks are sent to the helper.
+The volume root is archived as `.`; no other workflow tasks are sent to the helper.
 The volume is mounted read-only, without stopping containers or making a
 staging copy. **This is not a snapshot:** concurrent writes can produce
 inconsistent files or application data. Arrange application-level quiescence
