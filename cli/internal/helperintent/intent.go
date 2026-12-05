@@ -53,10 +53,6 @@ func OpenExisting() (*Store, error) {
 		return nil, err
 	}
 	defer base.Close()
-	info, err := base.Stat()
-	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("helper state parent must be user-owned and not group/world writable")
-	}
 	fd, err := syscall.Openat(int(base.Fd()), "cairn-helper-intents", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, syscall.ENOENT) {
 		return nil, nil
@@ -65,6 +61,11 @@ func OpenExisting() (*Store, error) {
 		return nil, err
 	}
 	dir := os.NewFile(uintptr(fd), "cairn-helper-intents")
+	info, err := base.Stat()
+	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+		dir.Close()
+		return nil, errors.New("helper state parent must be user-owned and not group/world writable")
+	}
 	info, err = dir.Stat()
 	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
 		dir.Close()

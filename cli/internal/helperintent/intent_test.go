@@ -119,3 +119,22 @@ func TestOpenExistingDoesNotCreateState(t *testing.T) {
 		t.Fatal("lost prior marker")
 	}
 }
+
+func TestOpenExistingChecksParentOnlyWhenIntentDirectoryExists(t *testing.T) {
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	if err := os.Chmod(state, 0777); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenExisting()
+	if err != nil || store != nil {
+		t.Fatalf("no intent directory: %v %v", store, err)
+	}
+	if err := os.Mkdir(filepath.Join(state, "cairn-helper-intents"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if store, err := OpenExisting(); err == nil {
+		store.Close()
+		t.Fatal("accepted unsafe parent with an intent directory")
+	}
+}
