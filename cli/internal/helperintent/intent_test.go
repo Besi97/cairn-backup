@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -64,6 +65,109 @@ func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
 	}
 	if err := next.Clear(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInspectInvalidMarkerPreservesCause(t *testing.T) {
+	state := t.TempDir()
+	s, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	id := strings.Repeat("a", 64)
+	name, err := intentName(id, "job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("missing", filepath.Join(state, "cairn-helper-intents", name)); err != nil {
+		t.Fatal(err)
+	}
+	err = s.CheckWorkflow(id, "job")
+	var inspect *InspectError
+	if !errors.As(err, &inspect) || !errors.Is(err, syscall.ELOOP) {
+		t.Fatalf("inspect error lost cause: %v", err)
+	}
+	if err := s.CheckWorkflow("invalid", "job"); errors.As(err, &inspect) {
+		t.Fatalf("invalid identity classified as inspect failure: %v", err)
+	}
+}
+
+func TestStateAccessIOFailureIsUncertain(t *testing.T) {
+	state := t.TempDir()
+	ioFailure := func(string) (*os.File, error) {
+		return nil, &os.PathError{Op: "open", Path: "private-path", Err: syscall.EIO}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() (*Store, error)
+	}{
+		{"open existing", func() (*Store, error) { return openExisting(state, ioFailure) }},
+		{"open default parent", func() (*Store, error) { return open(state, os.MkdirAll, ioFailure) }},
+		{"prepare default parent", func() (*Store, error) {
+			return open(state, func(string, os.FileMode) error { return syscall.EIO }, os.Open)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := tc.run()
+			if store != nil {
+				store.Close()
+				t.Fatal("opened store after I/O failure")
+			}
+			var inspect *InspectError
+			if !errors.As(err, &inspect) || !errors.Is(err, syscall.EIO) {
+				t.Fatalf("I/O error lost classification or cause: %v", err)
+			}
+		})
+	}
+	for _, cause := range []error{syscall.ENOTDIR, syscall.EINVAL, syscall.ENAMETOOLONG, syscall.EEXIST} {
+		err := stateAccessError(cause)
+		var inspect *InspectError
+		if errors.As(err, &inspect) || !errors.Is(err, cause) {
+			t.Fatalf("invalid path classified as uncertain: %v", err)
+		}
+	}
+}
+
+func TestPersistenceFailureClassification(t *testing.T) {
+	file, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	err = persist(file, dir, "cairn-test")
+	if !errors.Is(err, ErrPersistence) || !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("persistence error lost classification or cause: %v", err)
+	}
+}
+
+func TestRelativeStateUsesAbsoluteHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", "relative-state")
+	store, err := OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	if _, err := store.Begin(id, "job", "cairn-test"); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	if _, err := os.Stat(filepath.Join(home, ".local", "state", "cairn-helper-intents")); err != nil {
+		t.Fatal(err)
+	}
+	existing, err := OpenExisting()
+	if err != nil || existing == nil {
+		t.Fatalf("open existing: %v", err)
+	}
+	defer existing.Close()
+	if !errors.Is(existing.CheckWorkflow(id, "job"), ErrUncertain) {
+		t.Fatal("relative state did not find home marker")
 	}
 }
 

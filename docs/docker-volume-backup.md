@@ -46,6 +46,14 @@ staging copy. **This is not a snapshot:** concurrent writes can produce
 inconsistent files or application data. Arrange application-level quiescence
 separately if consistency requires it.
 
+The TUI task inspector shows configured settings. The start confirmation shows
+the volume, repository, prepared image and archive. Progress identifies the
+volume task; helper cleanup is part of that task, not a separate `finally`
+task or progress event.
+Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
+When Cairn detects a potentially retained helper intent, the TUI completion
+message points to the recovery steps below, including after cancellation.
+
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
 atomically prevent deletion and recreation between inspection and creation.
@@ -74,12 +82,20 @@ keys directory and a trusted, pinned image to limit exposure.
 
 An interrupted host or Docker failure can leave a helper running. Cairn fails
 closed rather than starting the same workflow or a replacement agent while an
-intent remains. Stop the affected agent and ensure no other Cairn process is
-running the workflow. Inspect the files in
-`${XDG_STATE_HOME:-$HOME/.local/state}/cairn-helper-intents/`; each contains
-the generated container name. For each affected marker, use `docker inspect`
-to verify the named container and remove that exact container with
-`docker rm -f NAME` if it exists. Only after Docker confirms it is absent,
-remove the corresponding marker file and restart Cairn. If Docker cannot be
-contacted or its state is uncertain, do not remove the marker. Keep unrelated
-markers and containers intact.
+intent remains or cannot be inspected. Stop the affected agent and ensure no
+other Cairn process is running the workflow. Use the same state environment as
+the affected run: the state directory is `XDG_STATE_HOME` if absolute, otherwise
+`$HOME/.local/state` (with an absolute `HOME`). Inspect its
+`cairn-helper-intents/` directory. A complete marker contains the generated
+container name; an inaccessible, empty or incomplete marker may not identify
+the helper. Never treat a partial name as an identity.
+
+For a reliably identified helper, use `docker inspect` and remove that exact
+container with `docker rm -f NAME` if it exists. Only remove its marker after
+Docker confirms the helper is absent. If the marker cannot be read or the
+helper cannot be identified, keep the marker: investigate permissions, Cairn
+diagnostics and Docker's container list (`docker ps -a --no-trunc`) to establish
+what happened. A failed intent persistence occurs before helper creation for
+that attempt, but marker contents alone do not establish its history. If Docker
+cannot be contacted or absence cannot be established, do not remove the marker
+or restart the workflow. Keep unrelated markers and containers intact.

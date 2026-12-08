@@ -15,6 +15,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
@@ -142,6 +143,43 @@ func TestCleanupConfirmationAndInspector(t *testing.T) {
 	}
 }
 
+func TestDockerVolumePlanAndProgress(t *testing.T) {
+	m := manualModel(t)
+	m.selected.Workflows["alpha"] = config.Workflow{Stages: []config.Stage{
+		{Tasks: []config.Task{{Type: "docker_volume_backup", Repository: "repo", Volume: "app-data", Image: "cairn:test", ArchiveName: "daily"}}},
+		{Tasks: []config.Task{{Type: "compact", Repository: "repo"}}},
+	}}
+	plan, err := workflow.Prepare(m.selected, "alpha", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.prepared = &workflow.Manual{Plan: plan}
+	text := m.confirmation()
+	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Contains(text, "Finally cleanup") || strings.Contains(text, "secret-passphrase") {
+		t.Fatalf("unexpected cleanup or secret: %q", text)
+	}
+	for _, tc := range []struct {
+		event lifecycle.Event
+		want  string
+	}{
+		{lifecycle.Event{Kind: lifecycle.TaskStarted, Stage: 1, Task: 1, Operation: "docker_volume_backup"}, "Docker volume backup started"},
+		{lifecycle.Event{Kind: lifecycle.TaskFinished, Stage: 1, Task: 1, Operation: "docker_volume_backup", Outcome: lifecycle.Failure}, "Docker volume backup failure"},
+		{lifecycle.Event{Kind: lifecycle.TaskSkipped, Stage: 1, Task: 1, Operation: "docker_volume_backup", Outcome: lifecycle.Skipped}, "Docker volume backup skipped"},
+	} {
+		m.page = progressPage
+		m.runs.message = progressMessage(tc.event)
+		m.refresh()
+		if !strings.Contains(m.View().Content, tc.want) {
+			t.Fatalf("missing progress %q: %q", tc.want, m.View().Content)
+		}
+	}
+}
+
 func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
 	for _, tc := range []struct {
 		outcome borg.Outcome
@@ -156,6 +194,49 @@ func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
 			t.Fatalf("message=%q", msg)
 		}
 		r.close()
+	}
+}
+
+func TestManualRecoveryGuidanceDoesNotUseGenericErrors(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, errors.Join(borg.ErrProcessGroupNotStopped, errors.New("private-secret"))
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	if strings.Contains(msg, "private-secret") || strings.Contains(msg, helperRecoveryNotice) {
+		t.Fatalf("unsafe or misleading completion: %q", msg)
+	}
+}
+
+func TestManualPersistenceFailureGuidance(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, errors.Join(helperintent.ErrRecoveryRequired, helperintent.ErrPersistence, errors.New("private-secret"))
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	for _, want := range []string{"FAILED", "An incomplete marker may not identify the helper", "absolute XDG_STATE_HOME", "absolute HOME"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q: %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "private-secret") {
+		t.Fatalf("private error exposed: %q", msg)
+	}
+}
+
+func TestManualStateIOFailureGuidanceIsRedacted(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, &helperintent.InspectError{
+			Err: &os.PathError{Op: "open", Path: "private-secret", Err: syscall.EIO},
+		}
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	if !strings.Contains(msg, helperRecoveryNotice) || strings.Contains(msg, "private-secret") {
+		t.Fatalf("unsafe or missing guidance: %q", msg)
 	}
 }
 

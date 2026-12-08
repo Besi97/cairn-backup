@@ -13,6 +13,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
@@ -22,13 +23,14 @@ type manualDone struct{ message string }
 type manualProgress struct{ message string }
 
 type manualRunner struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	active  bool
-	message string
-	name    string
-	run     func(context.Context, workflow.Manual) (workflow.Result, error)
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	active   bool
+	message  string
+	recovery bool
+	name     string
+	run      func(context.Context, workflow.Manual) (workflow.Result, error)
 }
 
 func newManualRunner() *manualRunner {
@@ -42,6 +44,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	stop := func() { cancel(cancellation.Signal(syscall.SIGINT)) }
 	r.cancel, r.done, r.active = stop, make(chan struct{}), true
 	r.name = config.DisplayText(manual.Plan.Name)
+	r.recovery = false
 	r.message = "RUNNING: q / Ctrl+C cancels and waits."
 	done := r.done
 	result := make(chan manualDone, 1)
@@ -70,6 +73,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		outcome, err := r.run(ctx, manual)
 		message := "FAILED: Borg diagnostics were not retained; check history."
 		var cleanup *workflow.CleanupError
+		var inspect *helperintent.InspectError
 		switch {
 		case errors.Is(err, runlock.ErrBusy):
 			message = "BUSY: workflow already running; not queued."
@@ -86,10 +90,16 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if errors.Is(err, workflow.ErrDockerExecMayBeRunning) {
 			message += " Docker exec may still be running inside the container."
 		}
+		r.recovery = errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) || errors.As(err, &inspect)
+		if r.recovery {
+			message += " " + helperRecoveryNotice
+		}
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
 }
+
+const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent without confirming the helper is absent. An incomplete marker may not identify the helper. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
 
 func waitManual(result <-chan manualDone, progress <-chan manualProgress) tea.Cmd {
 	return func() tea.Msg {
@@ -121,8 +131,14 @@ func progressMessage(event lifecycle.Event) string {
 	case lifecycle.StageFinished, lifecycle.StageSkipped:
 		return fmt.Sprintf("RUNNING: stage %d %s.", event.Stage, config.DisplayText(string(event.Outcome)))
 	case lifecycle.TaskStarted:
+		if event.Operation == "docker_volume_backup" {
+			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup started (includes helper cleanup).", event.Stage, event.Task)
+		}
 		return fmt.Sprintf("RUNNING: stage %d task %d started.", event.Stage, event.Task)
 	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
+		if event.Operation == "docker_volume_backup" {
+			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
+		}
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 	case lifecycle.CleanupStarted:
 		if event.CleanupPhase == "finally" {
@@ -161,6 +177,11 @@ func (m Model) confirmation() string {
 					kind = "docker_exec (container " + config.DisplayText(task.Command.Container)
 				}
 				rows = append(rows, fmt.Sprintf("  %d. %s; timeout %s)", j+1, kind, task.Command.Timeout))
+			} else if task.Docker != nil {
+				rows = append(rows, fmt.Sprintf("  %d. docker_volume_backup → %s\nVolume: %s · Image: %s\n%s",
+					j+1, config.DisplayText(task.Repository), config.DisplayText(task.Docker.Volume),
+					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
+					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}
