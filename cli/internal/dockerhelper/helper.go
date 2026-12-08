@@ -254,6 +254,9 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
 		clearErr := intent.Clear()
 		if borg.IsCancellation(err) {
+			if clearErr != nil {
+				clearErr = &borg.SecondaryError{Err: clearErr}
+			}
 			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(err, clearErr)
 		}
 		return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), clearErr)

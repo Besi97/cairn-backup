@@ -9,9 +9,65 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 )
+
+func TestDockerVolumeInspectCancellationReportsIntentError(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("TEST_STATE", filepath.Join(base, "state", "cairn-helper-intents"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	t.Setenv("PATH", base+":"+os.Getenv("PATH"))
+	script := `#!/bin/sh
+if [ "$3" != volume ]; then exit 2; fi
+for marker in "$TEST_STATE"/*.intent; do
+  rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
+done
+printf 'INSPECT-READY\n' >&2
+exec sleep 30
+`
+	if err := os.WriteFile(filepath.Join(base, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "repo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	config := `version: 1
+repositories:
+  local: {location: ./repo}
+workflows:
+  backup:
+    stages:
+      - tasks:
+          - {type: docker_volume_backup, repository: local, volume: app-data, image: cairn:test, archive_name: test}
+`
+	path := filepath.Join(base, "config.yaml")
+	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	var stdout, stderr bytes.Buffer
+	code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout,
+		cancelOnText{&stderr, "INSPECT-READY", func() { cancel(cancellation.Signal(syscall.SIGINT)) }}, "test")
+	if code != 130 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "remove helper intent") {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	code = Run(t.Context(), []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
+	if code == 0 || !strings.Contains(stderr.String(), "manual recovery required") {
+		t.Fatalf("intent did not block restart: code=%d stderr=%q", code, &stderr)
+	}
+}
 
 func TestDockerVolumeWorkflowDispatch(t *testing.T) {
 	base := t.TempDir()

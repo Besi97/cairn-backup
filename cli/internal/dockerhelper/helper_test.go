@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +28,79 @@ func (w *readyWriter) Write(p []byte) (int, error) {
 		w.once.Do(func() { close(w.ready) })
 	}
 	return len(p), nil
+}
+
+func TestInspectCancellationIntentClear(t *testing.T) {
+	for _, failClear := range []bool{false, true} {
+		t.Run(fmt.Sprintf("clear_failure_%t", failClear), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_STATE", filepath.Join(dir, "state", "cairn-helper-intents"))
+			t.Setenv("TEST_FAIL_CLEAR", strconv.FormatBool(failClear))
+			script := `#!/bin/sh
+if [ "$3" != volume ]; then exit 2; fi
+if [ "$TEST_FAIL_CLEAR" = true ]; then
+  for marker in "$TEST_STATE"/*.intent; do
+    rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
+  done
+fi
+printf 'helper-started\n' >&2
+exec sleep 30
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := strings.Repeat("a", 64)
+			spec := Spec{Image: "image", Volume: "data", ConfigID: id, Workflow: "job", IntentStore: store,
+				Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			output := &readyWriter{ready: make(chan struct{})}
+			type response struct {
+				result borg.Result
+				err    error
+			}
+			done := make(chan response, 1)
+			go func() {
+				result, err := Run(ctx, spec, output)
+				done <- response{result, err}
+			}()
+			select {
+			case <-output.ready:
+				cancel()
+			case <-time.After(10 * time.Second):
+				t.Fatal("volume inspection did not start")
+			}
+			select {
+			case got := <-done:
+				var secondary *borg.SecondaryError
+				if got.result.Outcome != borg.Interrupted || !errors.Is(got.err, context.Canceled) {
+					t.Fatalf("cancellation lost: %+v %v", got.result, got.err)
+				}
+				if errors.As(got.err, &secondary) != failClear {
+					t.Fatalf("unexpected secondary diagnostic: %v", got.err)
+				}
+				if failClear && !strings.Contains(secondary.Error(), "remove helper intent") {
+					t.Fatalf("missing intent diagnostic: %v", got.err)
+				}
+				if gotBlocked := errors.Is(store.CheckConfig(id), helperintent.ErrUncertain); gotBlocked != failClear {
+					t.Fatalf("intent blocking = %t, want %t", gotBlocked, failClear)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("helper did not finish")
+			}
+		})
+	}
 }
 
 func TestStartCleanupFailurePreservesCancellation(t *testing.T) {
