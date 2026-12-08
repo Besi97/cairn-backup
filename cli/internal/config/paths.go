@@ -140,7 +140,7 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 			for ti := range workflow.Stages[si].Tasks {
 				task := &workflow.Stages[si].Tasks[ti]
 				fields := []string{"workflows", name, "stages", strconv.Itoa(si), "tasks", strconv.Itoa(ti)}
-				if task.Type == "command" || task.Type == "shell" {
+				if task.Type == "command" || task.Type == "shell" || task.Type == "docker_exec" {
 					if task.TimeoutSeconds == 0 {
 						task.TimeoutSeconds = DefaultCommandTimeoutSeconds
 					}
@@ -152,6 +152,9 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 							return fail(append(fields, "command"), "must be a nonempty command string without NUL")
 						}
 						continue
+					}
+					if task.Type == "docker_exec" && (strings.TrimSpace(task.Container) == "" || strings.ContainsRune(task.Container, 0) || strings.HasPrefix(task.Container, "-")) {
+						return fail(append(fields, "container"), "must be a container name or ID without NUL or a leading dash")
 					}
 					if task.Program == "" || strings.ContainsRune(task.Program, 0) {
 						return fail(append(fields, "program"), "must be a nonempty executable name or path without NUL")

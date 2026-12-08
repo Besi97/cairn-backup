@@ -366,6 +366,10 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	return TaskResult{Result: result, Err: err, Recovery: recovery}
 }
 
+// ErrDockerExecMayBeRunning indicates that losing the client does not prove the
+// remote exec has stopped.
+var ErrDockerExecMayBeRunning = errors.New("Docker exec may still be running inside the container")
+
 func runCommand(ctx context.Context, runner OperationRunner, output *Output, attribution string, command *Command) (borg.Result, error) {
 	result := borg.Result{Outcome: borg.Failure, ExitCode: -1}
 	if command.Timeout <= 0 {
@@ -395,8 +399,16 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 		}
 	}
 	var cleanupErr error
+	// A plain nonzero client exit may be either the container command's status
+	// or a Docker client/daemon error. Only distinguish it from loss of the
+	// client; it is not proof that the remote process stopped.
+	_, normalExit := err.(*exec.ExitError)
+	uncertainExec := err != nil && (!normalExit || result.Signal != 0) || outputErr != nil
+	if command.Container != "" && cmd.Process != nil && uncertainExec {
+		cleanupErr = &borg.SecondaryError{Err: ErrDockerExecMayBeRunning}
+	}
 	if errors.Is(err, borg.ErrProcessGroupNotStopped) {
-		cleanupErr = fmt.Errorf("command process group did not stop: %w", borg.ErrProcessGroupNotStopped)
+		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("command process group did not stop: %w", borg.ErrProcessGroupNotStopped))
 	}
 	if errors.Is(err, context.DeadlineExceeded) && context.Cause(childCtx) == timeoutCause {
 		return result, errors.Join(errors.New("command timed out"), cleanupErr, outputErr)
@@ -409,16 +421,16 @@ func runCommand(ctx context.Context, runner OperationRunner, output *Output, att
 		return result, errors.Join(errors.New("command output failed"), cleanupErr, outputErr)
 	}
 	if err != nil {
-		if cleanupErr != nil {
-			return result, cleanupErr
-		}
 		if result.Signal != 0 {
-			return result, fmt.Errorf("command terminated by signal %d", result.Signal)
+			return result, errors.Join(fmt.Errorf("command terminated by signal %d", result.Signal), cleanupErr)
 		}
 		if result.ExitCode > 0 {
-			return result, fmt.Errorf("command exited with code %d", result.ExitCode)
+			if command.Container != "" && normalExit {
+				return result, errors.Join(fmt.Errorf("Docker client exited with code %d; container process state is not confirmed", result.ExitCode), cleanupErr)
+			}
+			return result, errors.Join(fmt.Errorf("command exited with code %d", result.ExitCode), cleanupErr)
 		}
-		return result, errors.New("command could not run")
+		return result, errors.Join(errors.New("command could not run"), cleanupErr)
 	}
 	result.Outcome = borg.Success
 	return result, nil

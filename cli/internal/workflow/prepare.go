@@ -39,10 +39,11 @@ type Task struct {
 }
 
 type Command struct {
-	Program string
-	Args    []string
-	Dir     string
-	Timeout time.Duration
+	Program   string
+	Args      []string
+	Dir       string
+	Timeout   time.Duration
+	Container string
 }
 
 // Prepare adapts a fully loaded configuration to the same primitives used by
@@ -71,7 +72,7 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 	for i, stage := range definition.Stages {
 		tasks := make([]Task, 0, len(stage.Tasks))
 		for j, task := range stage.Tasks {
-			if task.Type == "command" || task.Type == "shell" {
+			if task.Type == "command" || task.Type == "shell" || task.Type == "docker_exec" {
 				prepared, err := prepareCommand(task, selected.Directory)
 				if err != nil {
 					return Plan{}, fmt.Errorf("stage %d task %d: %w", i+1, j+1, err)
@@ -107,8 +108,11 @@ func prepareCommand(task config.Task, directory string) (Task, error) {
 	if task.Type == "shell" {
 		program, args, scope = task.Shell, []string{"-c", task.Command}, "trusted shell command"
 	}
+	if task.Type == "docker_exec" {
+		program, args, scope = "docker", append([]string{"exec", task.Container, task.Program}, task.Args...), "trusted Docker container exec"
+	}
 	return Task{Type: task.Type, Scope: scope, Command: &Command{
-		Program: program, Args: args, Dir: directory, Timeout: time.Duration(timeout) * time.Second,
+		Program: program, Args: args, Dir: directory, Timeout: time.Duration(timeout) * time.Second, Container: task.Container,
 	}}, nil
 }
 

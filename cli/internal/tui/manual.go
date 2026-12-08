@@ -83,6 +83,9 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if errors.As(err, &cleanup) {
 			message += " Cleanup failed or was skipped; use the CLI for diagnostics."
 		}
+		if errors.Is(err, workflow.ErrDockerExecMayBeRunning) {
+			message += " Docker exec may still be running inside the container."
+		}
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
@@ -153,6 +156,9 @@ func (m Model) confirmation() string {
 				kind := "command (trusted executable"
 				if task.Type == "shell" {
 					kind = "shell (trusted shell command"
+				}
+				if task.Type == "docker_exec" {
+					kind = "docker_exec (container " + config.DisplayText(task.Command.Container)
 				}
 				rows = append(rows, fmt.Sprintf("  %d. %s; timeout %s)", j+1, kind, task.Command.Timeout))
 			} else {

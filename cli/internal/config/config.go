@@ -55,6 +55,7 @@ type Stage struct {
 // Task is a schema-validated discriminated union. Only fields belonging to Type
 // can be populated. Sources, exclusions, and archive templates remain literal.
 type Task struct {
+	Container      string          `json:"container"`
 	Type           string          `json:"type"`
 	Program        string          `json:"program"`
 	Shell          string          `json:"shell"`
