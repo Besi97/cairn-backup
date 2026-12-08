@@ -74,19 +74,22 @@ type Mount struct {
 // Run returns; its marker is persisted before Docker is contacted.
 type Spec struct {
 	Image, Volume, ConfigID, Workflow string
+	StopContainers                    []string
 	// LocalRepository is mounted at its host path, preserving Borg's recorded
 	// repository location and relocation checks.
 	LocalRepository string
 	Request         Request
 	Mounts          []Mount
 	IntentStore     *helperintent.Store
+	intent          *helperintent.Intent
+	record          *helperintent.Record
 }
 
 var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // Run creates a named container, attaches to it, and confirms removal before
 // clearing the durable marker. Any ambiguous Docker error retains the marker.
-func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
+func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
 	failure := borg.Result{Outcome: borg.Failure, ExitCode: -1}
 	if spec.IntentStore == nil || spec.Image == "" || strings.HasPrefix(spec.Image, "-") ||
 		!volumeName.MatchString(spec.Volume) || strings.ContainsAny(spec.Image, "\x00\n") {
@@ -236,23 +239,35 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 		}
 		args = append(args, "--mount", value)
 	}
-	nameBytes := make([]byte, 16)
-	if _, err := rand.Read(nameBytes); err != nil {
-		return failure, err
-	}
-	name := "cairn-helper-" + hex.EncodeToString(nameBytes)
-	intent, err := spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, name)
-	if err != nil {
-		if errors.Is(err, helperintent.ErrUncertain) {
-			return failure, errors.Join(err, borg.ErrProcessGroupNotStopped)
+	name := ""
+	intent := spec.intent
+	if intent == nil {
+		nameBytes := make([]byte, 16)
+		if _, err := rand.Read(nameBytes); err != nil {
+			return failure, err
 		}
-		return failure, err
+		name = "cairn-helper-" + hex.EncodeToString(nameBytes)
+		intent, err = spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, name)
+		if err != nil {
+			if errors.Is(err, helperintent.ErrUncertain) {
+				return failure, errors.Join(err, borg.ErrProcessGroupNotStopped)
+			}
+			return failure, err
+		}
+	} else {
+		name = spec.record.Helper
+	}
+	clear := func() error {
+		if spec.intent != nil {
+			return nil // The caller owns the combined marker.
+		}
+		return intent.Clear()
 	}
 	// Docker's volume mount would silently create a missing named volume.
 	inspect := exec.Command("docker", "--host", host, "volume", "inspect", spec.Volume)
 	inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
-		clearErr := intent.Clear()
+		clearErr := clear()
 		if borg.IsCancellation(err) {
 			if clearErr != nil {
 				clearErr = &borg.SecondaryError{Err: clearErr}
@@ -262,6 +277,12 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 		return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), clearErr)
 	}
 	args = append(args, "--name", name, "--mount", "type=volume,src="+spec.Volume+",dst=/cairn-volume,readonly,volume-nocopy", spec.Image, "__docker-volume-helper")
+	if spec.record != nil {
+		spec.record.HelperState = "create_requested"
+		if err := intent.WriteRecord(*spec.record); err != nil {
+			return failure, err
+		}
+	}
 	create := exec.Command("docker", args...)
 	create.Stdout, create.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
@@ -294,17 +315,33 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	remove.Stdout, remove.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
 		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
+		if spec.record != nil {
+			result, primary := helperOutcome(code, statusErr, runErr, interrupted)
+			return result, &helperCleanupFailure{primary: primary, cleanup: cleanupErr}
+		}
 		if interrupted {
 			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: cleanupErr})
 		}
 		return failure, errors.Join(runErr, cleanupErr)
 	}
-	if err := intent.Clear(); err != nil {
+	if spec.record != nil {
+		spec.record.HelperState = "removed"
+		if err := intent.WriteRecord(*spec.record); err != nil {
+			result, primary := helperOutcome(code, statusErr, runErr, interrupted)
+			return result, &helperCleanupFailure{primary: primary, cleanup: errors.Join(err, borg.ErrProcessGroupNotStopped)}
+		}
+	}
+	if err := clear(); err != nil {
 		if interrupted {
 			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: err})
 		}
 		return failure, errors.Join(runErr, err)
 	}
+	return helperOutcome(code, statusErr, runErr, interrupted)
+}
+
+func helperOutcome(code int, statusErr, runErr error, interrupted bool) (borg.Result, error) {
+	failure := borg.Result{Outcome: borg.Failure, ExitCode: -1}
 	if interrupted {
 		return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, runErr
 	}

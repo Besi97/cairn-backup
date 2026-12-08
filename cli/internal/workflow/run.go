@@ -31,9 +31,10 @@ type helperContext struct {
 }
 
 type TaskResult struct {
-	Result   borg.Result
-	Err      error
-	Recovery *report.Evidence
+	Result     borg.Result
+	Err        error
+	CleanupErr error
+	Recovery   *report.Evidence
 }
 
 // CleanupError identifies a cleanup problem separately from the run outcome.
@@ -154,7 +155,9 @@ func (e Executor) Run(ctx context.Context, plan Plan) (result Result, runErr err
 
 func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, presentation *presentation) (result Result, runErr error) {
 	events.Emit(lifecycle.Event{Kind: lifecycle.RunStarted})
+	var taskCleanup error
 	defer func() {
+		runErr = errors.Join(runErr, taskCleanup)
 		reason := lifecycle.PriorFailure
 		if result.Outcome == borg.Interrupted {
 			reason = lifecycle.Cancelled
@@ -253,6 +256,9 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 		var failures []error
 		interrupted := false
 		for j, task := range results {
+			if task.CleanupErr != nil {
+				taskCleanup = errors.Join(taskCleanup, &CleanupError{Err: fmt.Errorf("stage %d task %d: %w", i+1, j+1, task.CleanupErr)})
+			}
 			if task.Result.Outcome == borg.Interrupted && ctx.Err() != nil && errors.Is(task.Err, ctx.Err()) {
 				interrupted = true
 			}
@@ -277,6 +283,9 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 			return result, errors.Join(append([]error{err}, failures...)...)
 		}
 		events.Emit(lifecycle.Event{Kind: lifecycle.StageFinished, Stage: i + 1, Outcome: lifecycle.FromBorg(result.Outcome)})
+		if taskCleanup != nil {
+			return result, errors.Join(failures...)
+		}
 		if result.Outcome != borg.Success {
 			return result, errors.Join(failures...)
 		}
@@ -334,6 +343,7 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	diagnostics := display.NewLines(output.Writer(false, display.Label("borg", attribution)))
 	var result borg.Result
 	var err error
+	var cleanupErr error
 	var recovery *report.Evidence
 	if task.Command != nil {
 		result, err = runCommand(ctx, runner, output, attribution, task.Command)
@@ -345,7 +355,7 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 		} else {
 			spec := *task.Docker
 			spec.IntentStore, spec.ConfigID, spec.Workflow = guard.store, guard.configID, guard.workflow
-			result, err = dockerhelper.Run(ctx, spec, diagnostics)
+			result, err, cleanupErr = dockerhelper.RunWithCleanup(ctx, spec, diagnostics)
 		}
 	} else if task.Drill != nil {
 		borgRunner, ok := runner.(borg.Runner)
@@ -414,7 +424,7 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 		}
 		err = errors.Join(err, outputErr)
 	}
-	return TaskResult{Result: result, Err: err, Recovery: recovery}
+	return TaskResult{Result: result, Err: err, CleanupErr: cleanupErr, Recovery: recovery}
 }
 
 // ErrDockerExecMayBeRunning indicates that losing the client does not prove the

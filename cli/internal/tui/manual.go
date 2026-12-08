@@ -182,6 +182,13 @@ func (m Model) confirmation() string {
 					j+1, config.DisplayText(task.Repository), config.DisplayText(task.Docker.Volume),
 					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
 					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
+				if len(task.Docker.StopContainers) > 0 {
+					var targets []string
+					for _, target := range task.Docker.StopContainers {
+						targets = append(targets, config.DisplayText(target))
+					}
+					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Containers stopped by this task are restarted during task cleanup; recovery may be required.")
+				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}

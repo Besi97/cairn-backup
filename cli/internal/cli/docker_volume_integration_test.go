@@ -190,6 +190,12 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	t.Cleanup(func() { exec.Command("docker", "volume", "rm", restored).Run() })
 	docker("run", "--rm", "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sh", "-c", "printf 'volume contents\\n' > /data/payload")
 	docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data", "alpine:3.22", "chmod", "777", "/data")
+	app, worker, stopped := "cairn-196-app-"+suffix, "cairn-196-worker-"+suffix, "cairn-196-stopped-"+suffix
+	for _, name := range []string{app, worker, stopped} {
+		docker("create", "--name", name, "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sleep", "3600")
+		t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	}
+	docker("start", app, worker)
 	base := t.TempDir()
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
@@ -205,7 +211,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	uid := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
 	mount := "type=bind,src=" + repo + ",dst=/repo"
 	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image, "init", "--encryption=repokey", "/repo")
-	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, volume: %q, image: %q, archive_name: test}\n", source, image)
+	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, volume: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", source, image, app, worker, stopped)
 	path := filepath.Join(base, "config.yaml")
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -225,6 +231,11 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	stderr.Reset()
 	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code != 0 {
 		t.Fatalf("workflow exit %d: %s %s", code, &stdout, &stderr)
+	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("%s running = %s, want %s", tc.name, got, tc.state)
+		}
 	}
 	// The archived volume root is root-owned. Restore as root so Borg can
 	// recreate its ownership and mode before extracting the payload.

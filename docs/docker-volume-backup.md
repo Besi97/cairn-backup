@@ -30,6 +30,7 @@ workflows:
             volume: application-data
             archive_prefix: application
             exclude: ["*.tmp"]
+            stop_containers: ["application", "worker"]
 ```
 
 Use an existing named volume. By default the helper uses the official
@@ -41,10 +42,18 @@ protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. The
 same stage may contain at most one Docker volume task; use separate stages.
 The volume root is archived as `.`; no other workflow tasks are sent to the helper.
-The volume is mounted read-only, without stopping containers or making a
-staging copy. **This is not a snapshot:** concurrent writes can produce
-inconsistent files or application data. Arrange application-level quiescence
-separately if consistency requires it.
+The volume is mounted read-only, without a staging copy. Optionally,
+`stop_containers` names an explicit list of containers to stop before backup.
+Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
+alone and attempts to restart only containers whose stop it confirmed. Restart
+and helper removal are task cleanup, even after failure or cancellation; a
+failed stop skips the backup and attempts to restart earlier confirmed stops.
+Cleanup errors are reported separately from the backup outcome. A failure or
+ambiguous result may require manual recovery below.
+
+**This is not a snapshot:** other containers, host processes, or external
+actors can still write to the volume or change container state. Operators must
+coordinate those actors and arrange application-level quiescence if required.
 
 The TUI task inspector shows configured settings. The start confirmation shows
 the volume, repository, prepared image and archive. Progress identifies the
@@ -53,6 +62,7 @@ task or progress event.
 Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
 When Cairn detects a potentially retained helper intent, the TUI completion
 message points to the recovery steps below, including after cancellation.
+Configured stop targets and the implied restart are shown in the confirmation.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
@@ -86,13 +96,24 @@ intent remains or cannot be inspected. Stop the affected agent and ensure no
 other Cairn process is running the workflow. Use the same state environment as
 the affected run: the state directory is `XDG_STATE_HOME` if absolute, otherwise
 `$HOME/.local/state` (with an absolute `HOME`). Inspect its
-`cairn-helper-intents/` directory. A complete marker contains the generated
-container name; an inaccessible, empty or incomplete marker may not identify
-the helper. Never treat a partial name as an identity.
+`cairn-helper-intents/` directory. Legacy markers contain the generated helper
+name. For configured stop targets, a version 1 JSON marker also records the
+helper name and lifecycle and the resolved container IDs and states. An
+inaccessible, empty or incomplete marker may not identify all affected
+containers. Never treat a partial name or ID as an identity.
+
+States `stop_requested` and `restart_requested` mean the result is unknown,
+not that the action succeeded or failed. `stopped` means Cairn recorded its
+successful stop; `restarted` means it recorded a successful restart.
+`initially_stopped` was not stopped by this run. A crash between a Docker
+action and its durable record can leave even the preceding state stale. Check
+Docker and application state, including the actions of other actors, before
+deciding what to do. Cairn never replays a stale marker automatically.
 
 For a reliably identified helper, use `docker inspect` and remove that exact
 container with `docker rm -f NAME` if it exists. Only remove its marker after
-Docker confirms the helper is absent. If the marker cannot be read or the
+Docker confirms the helper is absent and all target containers have been
+investigated and safely restored as appropriate. If the marker cannot be read or the
 helper cannot be identified, keep the marker: investigate permissions, Cairn
 diagnostics and Docker's container list (`docker ps -a --no-trunc`) to establish
 what happened. A failed intent persistence occurs before helper creation for
