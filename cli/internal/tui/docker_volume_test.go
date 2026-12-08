@@ -1,0 +1,220 @@
+package tui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/history"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+)
+
+const volumeConfig = `version: 1
+repositories:
+  local: {location: ./repo, passphrase: never-display-this}
+workflows:
+  backup:
+    stages:
+      - tasks:
+          - type: docker_volume_backup
+            repository: local
+            volume: app-data
+            image: cairn:test
+            archive_name: daily
+            exclude: ["*.tmp"]
+`
+
+func volumeModel(t *testing.T, dir string) Model {
+	t.Helper()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte(volumeConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, _ := New(selected).Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	m := next.(Model)
+	m.page = workflowsPage
+	m.refresh()
+	return m
+}
+
+func TestDockerVolumeTaskInspector(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, _ = press(m, tea.KeyEnter, 0)
+	if m.page != taskPage {
+		t.Fatal("task inspector not opened")
+	}
+	contains(t, m, "Operation: docker_volume_backup", "Volume: app-data",
+		"Image: cairn:test", "Archive name: daily", "Exclude:", "*.tmp",
+		"Repository: local", "Passphrase: [redacted]", "not a snapshot",
+		"Helper cleanup is part of the task", "removal may fail or require manual recovery")
+}
+
+func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode, message string
+		outcome             lifecycle.Outcome
+		intent              bool
+	}{
+		{"success", "success", "SUCCESS", lifecycle.Success, false},
+		{"removal uncertain", "remove", "FAILED", lifecycle.Failure, true},
+		{"intent cleanup fails", "clear", "FAILED", lifecycle.Failure, true},
+		{"creation uncertain", "create", "FAILED", lifecycle.Failure, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_DIR", dir)
+			t.Setenv("TEST_MODE", tc.mode)
+			script := `#!/bin/sh
+printf '%s\n' "$3" >> "$TEST_DIR/calls"
+case "$3" in
+  volume) exit 0 ;;
+  create) [ "$TEST_MODE" != create ]; exit $? ;;
+  start)
+    cat >/dev/null
+    echo ready > "$TEST_DIR/ready"
+    read line < "$TEST_DIR/release"
+    exit 0 ;;
+  inspect) echo "exited 0"; exit 0 ;;
+  rm)
+    if [ "$TEST_MODE" = remove ]; then exit 1; fi
+    if [ "$TEST_MODE" = clear ]; then
+      for marker in "$TEST_DIR"/state/cairn-helper-intents/*.intent; do
+        rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
+      done
+    fi
+    exit 0 ;;
+esac
+exit 2
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(dir, "repo"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"ready", "release"} {
+				if err := syscall.Mkfifo(filepath.Join(dir, name), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ready, err := os.OpenFile(filepath.Join(dir, "ready"), os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ready.Close()
+			release, err := os.OpenFile(filepath.Join(dir, "release"), os.O_RDWR, 0600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release.Close()
+			store, err := history.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			m := volumeModel(t, dir)
+			var events []lifecycle.Event
+			m.runs.ctx = lifecycle.WithObserver(t.Context(), func(event lifecycle.Event) error {
+				events = append(events, event)
+				return store.Observe(event)
+			})
+			m, _ = press(m, 's', 0)
+			m, cmd := press(m, 'y', 0)
+			if tc.mode != "create" {
+				waiting := make(chan error, 1)
+				go func() { var b [6]byte; _, err := ready.Read(b[:]); waiting <- err }()
+				select {
+				case err := <-waiting:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("helper did not start")
+				}
+				next, nextCmd := m.Update(cmd())
+				m, cmd = next.(Model), nextCmd
+				if !strings.Contains(m.View().Content, "Docker volume backup started") {
+					t.Fatalf("missing progress: %s", m.View().Content)
+				}
+				if _, err := release.WriteString("continue\n"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			<-m.runs.done
+			foundFinished := false
+			for _, event := range events {
+				if event.Kind == lifecycle.TaskFinished {
+					foundFinished = event.Operation == "docker_volume_backup" && event.Outcome == tc.outcome &&
+						strings.Contains(progressMessage(event), "Docker volume backup "+string(tc.outcome))
+				}
+			}
+			if !foundFinished {
+				t.Fatalf("missing terminal volume task event: %+v", events)
+			}
+			var update tea.Msg
+			for {
+				update = cmd()
+				if progress, ok := update.(manualProgressWait); ok {
+					cmd = progress.next
+					continue
+				}
+				break
+			}
+			next, historyCmd := m.Update(update)
+			m = next.(Model)
+			if !strings.Contains(m.runs.message, tc.message) || (tc.outcome != lifecycle.Success && strings.Contains(m.runs.message, "SUCCESS")) {
+				t.Fatalf("completion: %s", m.runs.message)
+			}
+			m = finishHistory(t, m, historyCmd)
+			if len(m.history.runs) != 1 {
+				t.Fatalf("history: %+v", m.history.runs)
+			}
+			summary := m.history.runs[0].Summary
+			if summary.Outcome != tc.outcome || summary.Incomplete || summary.Partial || summary.Cleanup.Success != 0 || summary.Cleanup.Failure != 0 {
+				t.Fatalf("history: %+v", summary)
+			}
+			if tc.outcome == lifecycle.Success && summary.Tasks.Success != 1 || tc.outcome == lifecycle.Failure && summary.Tasks.Failure != 1 {
+				t.Fatalf("task history: %+v", summary.Tasks)
+			}
+			m.page = historyPage
+			m.refresh()
+			m, _ = press(m, tea.KeyEnter, 0)
+			contains(t, m, "Recorded outcome: "+string(tc.outcome))
+			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "volume\ncreate\nstart\ninspect\nrm\n"
+			if tc.mode == "create" {
+				want = "volume\ncreate\n"
+			}
+			if string(calls) != want {
+				t.Fatalf("docker calls: %q", calls)
+			}
+			intents, err := filepath.Glob(filepath.Join(dir, "state", "cairn-helper-intents", "*.intent"))
+			if err != nil || (len(intents) > 0) != tc.intent {
+				t.Fatalf("intents %v: %v", intents, err)
+			}
+			m.runs.close()
+			m.history.close()
+		})
+	}
+}
