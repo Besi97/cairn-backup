@@ -1,0 +1,100 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
+)
+
+type volumeResult struct {
+	job  int
+	rows []volume.Consumer
+	err  error
+}
+
+type volumeJob struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	result chan volumeResult
+}
+
+type volumeDiscovery struct {
+	ctx    context.Context
+	job    *volumeJob
+	source func(context.Context, string) ([]volume.Consumer, error)
+}
+
+func newVolumeDiscovery() *volumeDiscovery {
+	return &volumeDiscovery{ctx: context.Background(), source: volume.Discover}
+}
+
+func (d *volumeDiscovery) stop() {
+	if d.job != nil {
+		d.job.cancel()
+	}
+}
+
+func (d *volumeDiscovery) close() {
+	d.stop()
+	if d.job != nil {
+		<-d.job.done
+	}
+}
+
+func (d *volumeDiscovery) start(id int, name string) tea.Cmd {
+	previous := d.job
+	d.stop()
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	job := &volumeJob{cancel: cancel, done: make(chan struct{}), result: make(chan volumeResult, 1)}
+	d.job = job
+	source := d.source
+	go func() {
+		defer close(job.done)
+		defer cancel()
+		if previous != nil {
+			<-previous.done
+		}
+		if ctx.Err() != nil {
+			job.result <- volumeResult{job: id, err: ctx.Err()}
+			return
+		}
+		rows, err := source(ctx, name)
+		job.result <- volumeResult{job: id, rows: rows, err: err}
+	}()
+	return func() tea.Msg { return <-job.result }
+}
+
+func (m *Model) stopVolume() {
+	m.volumeDiscovery.stop()
+	if m.volumeLoading {
+		m.volumeJob++
+		m.volumeLoading = false
+		m.volumeName = ""
+	}
+}
+
+func (m Model) volumeDetails(name string) string {
+	prompt := "Press v to discover containers. Results are momentary and informational."
+	if m.volumeName != name {
+		return prompt
+	}
+	if m.volumeLoading {
+		return "Discovering containers..."
+	}
+	if m.volumeErr != nil {
+		return "Discovery failed. Check Docker access and the volume name; press v to retry."
+	}
+	if len(m.volumeRows) == 0 {
+		return "No containers found.\n" + prompt
+	}
+	rows := []string{prompt}
+	for _, row := range m.volumeRows {
+		rows = append(rows, fmt.Sprintf("%s · %s · %s\n  %s", config.DisplayText(row.Name), config.DisplayText(row.State), row.Mode, config.DisplayText(row.Destination)))
+	}
+	return strings.Join(rows, "\n\n")
+}

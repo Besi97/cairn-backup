@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/archive"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
@@ -41,33 +42,39 @@ const (
 
 // Model owns navigation and a validated TUI snapshot, separate from any agent.
 type Model struct {
-	selected       *config.Config
-	page           page
-	width          int
-	height         int
-	keys           keyMap
-	body           viewport.Model
-	details        viewport.Model
-	detailKey      string
-	title          string
-	subtitle       string
-	notice         string
-	workflow       int
-	task           int
-	repositoryFrom page
-	helpFrom       page
-	yamlFrom       page
-	yamlFields     []string
-	reloading      bool
-	status         string
-	browser        *archiveBrowser
-	history        *historyBrowser
-	runs           *manualRunner
-	prepared       *workflow.Manual
-	confirmFrom    page
-	progressFrom   page
-	exiting        bool
-	interrupted    bool
+	selected        *config.Config
+	page            page
+	width           int
+	height          int
+	keys            keyMap
+	body            viewport.Model
+	details         viewport.Model
+	detailKey       string
+	title           string
+	subtitle        string
+	notice          string
+	workflow        int
+	task            int
+	repositoryFrom  page
+	helpFrom        page
+	yamlFrom        page
+	yamlFields      []string
+	reloading       bool
+	status          string
+	browser         *archiveBrowser
+	history         *historyBrowser
+	runs            *manualRunner
+	prepared        *workflow.Manual
+	confirmFrom     page
+	progressFrom    page
+	exiting         bool
+	interrupted     bool
+	volumeJob       int
+	volumeName      string
+	volumeLoading   bool
+	volumeRows      []volume.Consumer
+	volumeErr       error
+	volumeDiscovery *volumeDiscovery
 }
 
 // New opens Home with an already validated configuration.
@@ -77,7 +84,7 @@ func New(selected *config.Config) Model {
 	details := viewport.New()
 	details.SoftWrap = true
 	return Model{selected: selected, keys: newKeyMap(), body: body, details: details,
-		browser: newArchiveBrowser(), history: newHistoryBrowser(), runs: newManualRunner()}
+		browser: newArchiveBrowser(), history: newHistoryBrowser(), runs: newManualRunner(), volumeDiscovery: newVolumeDiscovery()}
 }
 
 // Run uses only the supplied streams and leaves signal ownership with the CLI.
@@ -86,8 +93,10 @@ func Run(ctx context.Context, input io.Reader, output io.Writer, selected *confi
 	model.browser.ctx = ctx
 	model.history.ctx = ctx
 	model.runs.ctx = ctx
+	model.volumeDiscovery.ctx = ctx
 	defer model.browser.close()
 	defer model.history.close()
+	defer model.volumeDiscovery.close()
 	_, err := tea.NewProgram(model, tea.WithContext(ctx),
 		tea.WithInput(input), tea.WithOutput(output), tea.WithoutSignalHandler()).Run()
 	return errors.Join(err, finishManualRunner(output, model.runs))
@@ -105,7 +114,30 @@ func finishManualRunner(output io.Writer, runs *manualRunner) error {
 func (m Model) Init() tea.Cmd { return nil }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	previousPage, previousWorkflow, previousTask := m.page, m.workflowName(), m.task
+	next, cmd := m.update(msg)
+	updated := next.(Model)
+	if updated.volumeLoading {
+		keyMsg, isKey := msg.(tea.KeyPressMsg)
+		quitting := isKey && (key.Matches(keyMsg, m.keys.Interrupt) || (key.Matches(keyMsg, m.keys.Quit) && !m.browser.editing))
+		wasInspector := previousPage == workflowPage || previousPage == taskPage
+		if quitting || (wasInspector && (previousPage != updated.page || previousWorkflow != updated.workflowName() || previousTask != updated.task)) {
+			updated.stopVolume()
+			updated.refresh()
+		}
+	}
+	return updated, cmd
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case volumeResult:
+		if msg.job != m.volumeJob {
+			return m, nil
+		}
+		m.volumeLoading, m.volumeRows, m.volumeErr = false, msg.rows, msg.err
+		m.refresh()
+		return m, nil
 	case manualProgressWait:
 		m.runs.message = msg.message
 		m.refresh()
@@ -176,6 +208,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		switch {
+		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
+			m.volumeJob++
+			m.volumeName, m.volumeLoading = m.selectedTask().Volume, true
+			m.volumeRows, m.volumeErr = nil, nil
+			m.refresh()
+			return m, m.volumeDiscovery.start(m.volumeJob, m.volumeName)
 		case key.Matches(msg, m.keys.Interrupt):
 			m.browser.stop()
 			m.history.stop()
