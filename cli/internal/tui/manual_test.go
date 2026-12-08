@@ -226,6 +226,20 @@ func TestManualPersistenceFailureGuidance(t *testing.T) {
 	}
 }
 
+func TestManualStateIOFailureGuidanceIsRedacted(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, &helperintent.InspectError{
+			Err: &os.PathError{Op: "open", Path: "private-secret", Err: syscall.EIO},
+		}
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	if !strings.Contains(msg, helperRecoveryNotice) || strings.Contains(msg, "private-secret") {
+		t.Fatalf("unsafe or missing guidance: %q", msg)
+	}
+}
+
 func TestManualConfirmationAndCancellation(t *testing.T) {
 	m := manualModel(t)
 	started := make(chan string, 1)

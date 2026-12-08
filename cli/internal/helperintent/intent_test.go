@@ -93,6 +93,42 @@ func TestInspectInvalidMarkerPreservesCause(t *testing.T) {
 	}
 }
 
+func TestStateAccessIOFailureIsUncertain(t *testing.T) {
+	state := t.TempDir()
+	ioFailure := func(string) (*os.File, error) {
+		return nil, &os.PathError{Op: "open", Path: "private-path", Err: syscall.EIO}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func() (*Store, error)
+	}{
+		{"open existing", func() (*Store, error) { return openExisting(state, ioFailure) }},
+		{"open default parent", func() (*Store, error) { return open(state, os.MkdirAll, ioFailure) }},
+		{"prepare default parent", func() (*Store, error) {
+			return open(state, func(string, os.FileMode) error { return syscall.EIO }, os.Open)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := tc.run()
+			if store != nil {
+				store.Close()
+				t.Fatal("opened store after I/O failure")
+			}
+			var inspect *InspectError
+			if !errors.As(err, &inspect) || !errors.Is(err, syscall.EIO) {
+				t.Fatalf("I/O error lost classification or cause: %v", err)
+			}
+		})
+	}
+	for _, cause := range []error{syscall.ENOTDIR, syscall.EINVAL, syscall.ENAMETOOLONG, syscall.EEXIST} {
+		err := stateAccessError(cause)
+		var inspect *InspectError
+		if errors.As(err, &inspect) || !errors.Is(err, cause) {
+			t.Fatalf("invalid path classified as uncertain: %v", err)
+		}
+	}
+}
+
 func TestPersistenceFailureClassification(t *testing.T) {
 	file, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
 	if err != nil {

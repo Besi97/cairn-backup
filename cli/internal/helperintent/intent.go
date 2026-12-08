@@ -29,10 +29,12 @@ func (e *InspectError) Error() string { return fmt.Sprintf("inspect helper inten
 func (e *InspectError) Unwrap() error { return e.Err }
 
 func stateAccessError(err error) error {
-	if errors.Is(err, os.ErrPermission) {
-		return &InspectError{Err: err}
+	// These errors identify an invalid path rather than inaccessible state.
+	if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.EINVAL) ||
+		errors.Is(err, syscall.ENAMETOOLONG) || errors.Is(err, syscall.EEXIST) {
+		return err
 	}
-	return err
+	return &InspectError{Err: err}
 }
 
 // Store uses a persistent, private directory, never XDG_RUNTIME_DIR, which may
@@ -64,7 +66,11 @@ func OpenExisting() (*Store, error) {
 		}
 		state = filepath.Join(home, ".local", "state")
 	}
-	base, err := os.Open(state)
+	return openExisting(state, os.Open)
+}
+
+func openExisting(state string, openState func(string) (*os.File, error)) (*Store, error) {
+	base, err := openState(state)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -110,13 +116,17 @@ func OpenExisting() (*Store, error) {
 
 // Open creates or opens a private directory under an absolute state directory.
 func Open(state string) (*Store, error) {
+	return open(state, os.MkdirAll, os.Open)
+}
+
+func open(state string, mkdirAll func(string, os.FileMode) error, openState func(string) (*os.File, error)) (*Store, error) {
 	if !filepath.IsAbs(state) {
 		return nil, errors.New("helper state directory must be absolute")
 	}
-	if err := os.MkdirAll(state, 0700); err != nil {
+	if err := mkdirAll(state, 0700); err != nil {
 		return nil, stateAccessError(fmt.Errorf("create helper state parent: %w", err))
 	}
-	base, err := os.Open(state)
+	base, err := openState(state)
 	if err != nil {
 		return nil, stateAccessError(err)
 	}
@@ -148,7 +158,7 @@ func Open(state string) (*Store, error) {
 	// Make creation of the directory durable before any helper is launched.
 	if err := base.Sync(); err != nil {
 		dir.Close()
-		return nil, err
+		return nil, &InspectError{Err: err}
 	}
 	return &Store{dir: dir}, nil
 }
