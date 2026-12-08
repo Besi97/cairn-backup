@@ -23,7 +23,11 @@ jobs:
           CAIRN_DOCKER_TEST_IMAGE: cairn-docker-integration
           CAIRN_DOCKER_TEST_REQUIRED: "1"
           CAIRN_DOCKER_TRUST_SHARED_PATHS: "1"
-        run: go test -count=1 -v ./internal/cli -run '^TestDockerVolume(BackupRestore|CreationRace)$'
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/cli -run '^TestDockerVolume(BackupRestore|CreationRace)$' | tee "$RUNNER_TEMP/volume-backup-test.log"
+          grep -q '^--- PASS: TestDockerVolumeBackupRestore ' "$RUNNER_TEMP/volume-backup-test.log"
+          grep -q '^--- PASS: TestDockerVolumeCreationRace ' "$RUNNER_TEMP/volume-backup-test.log"
       - name: Test shared volume discovery
         working-directory: cli
         env:

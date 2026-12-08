@@ -44,6 +44,9 @@ same stage may contain at most one Docker volume task; use separate stages.
 The volume root is archived as `.`; no other workflow tasks are sent to the helper.
 The volume is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
+Alternatively set `auto_stop: true` instead of `stop_containers` to discover
+all running consumers of the selected volume at execution time, including
+read-only mounts. The default is not to stop any containers.
 Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
 alone and attempts to restart only containers whose stop it confirmed. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
@@ -53,7 +56,8 @@ reported separately from the backup task outcome and fail the workflow. A failur
 ambiguous result may require manual recovery below.
 
 **This is not a snapshot:** other containers, host processes, or external
-actors can still write to the volume or change container state. Operators must
+actors can still start or restart containers, write to the volume, or change
+mounts and container state after discovery or during the backup. Operators must
 coordinate those actors and arrange application-level quiescence if required.
 
 Run `cairn volume consumers application-data` to list attached containers,
@@ -72,7 +76,8 @@ task or progress event.
 Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
 When Cairn detects a potentially retained helper intent, the TUI completion
 message points to the recovery steps below, including after cancellation.
-Configured stop targets and the implied restart are shown in the confirmation.
+The confirmation shows point-in-time auto-stop matches; the run shows its actual
+discovered targets. Neither discovery prevents subsequent external changes.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot

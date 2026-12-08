@@ -164,7 +164,7 @@ func prepareTask(task config.Task, repository config.Repository, directory strin
 			return Task{}, err
 		}
 		prepared.Request.Access.Passphrase = repository.Passphrase
-		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, LocalRepository: local, StopContainers: append([]string(nil), task.StopContainers...),
+		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, LocalRepository: local, StopContainers: append([]string(nil), task.StopContainers...), AutoStop: task.AutoStop,
 			Request: dockerhelper.Request{Args: prepared.Request.Args, Dir: "/cairn-volume", Access: prepared.Request.Access}}
 		result.Scope = "archive template: " + prepared.Archive + "; live Docker volume (not a snapshot)"
 	case "recovery_check":

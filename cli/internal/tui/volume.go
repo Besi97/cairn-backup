@@ -12,7 +12,13 @@ import (
 )
 
 type volumeResult struct {
-	job  int
+	job     int
+	rows    []volume.Consumer
+	err     error
+	preview map[string]volumePreview
+}
+
+type volumePreview struct {
 	rows []volume.Consumer
 	err  error
 }
@@ -67,6 +73,49 @@ func (d *volumeDiscovery) start(id int, name string) tea.Cmd {
 		job.result <- volumeResult{job: id, rows: rows, err: err}
 	}()
 	return func() tea.Msg { return <-job.result }
+}
+
+func (d *volumeDiscovery) startPreview(id int, names []string) tea.Cmd {
+	previous := d.job
+	d.stop()
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	job := &volumeJob{cancel: cancel, done: make(chan struct{}), result: make(chan volumeResult, 1)}
+	d.job = job
+	go func() {
+		defer close(job.done)
+		defer cancel()
+		if previous != nil {
+			<-previous.done
+		}
+		results := make(map[string]volumePreview)
+		for _, name := range names {
+			if _, ok := results[name]; ok {
+				continue
+			}
+			rows, err := d.source(ctx, name)
+			results[name] = volumePreview{rows: rows, err: err}
+		}
+		job.result <- volumeResult{job: id, preview: results}
+	}()
+	return func() tea.Msg { return <-job.result }
+}
+
+func previewTargets(p volumePreview) string {
+	if p.err != nil {
+		return "Discovery failed; execution will retry."
+	}
+	seen := make(map[string]bool)
+	var names []string
+	for _, row := range p.rows {
+		if (row.Running || row.State == "running") && !seen[row.ID] {
+			seen[row.ID] = true
+			names = append(names, config.DisplayText(row.Name))
+		}
+	}
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
 }
 
 func (m *Model) stopVolume() {

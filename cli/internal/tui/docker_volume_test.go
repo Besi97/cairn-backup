@@ -161,6 +161,66 @@ func TestDockerVolumeInspectorShowsDiscoveryAndCleanup(t *testing.T) {
 	}
 }
 
+func TestAutoStopConfirmationDiscovery(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	w := m.selected.Workflows["backup"]
+	w.Stages[0].Tasks[0].AutoStop = true
+	m.selected.Workflows["backup"] = w
+	m.volumeDiscovery.source = func(ctx context.Context, name string) ([]volume.Consumer, error) {
+		return []volume.Consumer{
+			{Name: "reader", ID: "one", State: "running", Mode: "read-only"},
+			{Name: "stopped", ID: "two", State: "exited"},
+		}, nil
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 's', 0)
+	if cmd == nil || !m.volumeLoading || m.page != confirmPage {
+		t.Fatal("preview not started")
+	}
+	if !strings.Contains(m.confirmation(), "point-in-time") {
+		t.Fatal("missing preview caveat")
+	}
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	text := m.confirmation()
+	if !strings.Contains(text, "reader") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") {
+		t.Fatalf("unexpected preview: %s", text)
+	}
+}
+
+func TestAutoStopConfirmationCancelsDiscovery(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	w := m.selected.Workflows["backup"]
+	w.Stages[0].Tasks[0].AutoStop = true
+	m.selected.Workflows["backup"] = w
+	started, stopped := make(chan struct{}), make(chan struct{})
+	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 's', 0)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview did not start")
+	}
+	m, _ = press(m, tea.KeyEscape, 0)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview not canceled")
+	}
+	next, _ := m.Update(cmd())
+	if next.(Model).volumePreview != nil {
+		t.Fatal("stale preview accepted")
+	}
+}
+
 func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
 	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {

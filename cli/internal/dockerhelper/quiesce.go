@@ -15,7 +15,15 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 )
+
+type targetsObserverKey struct{}
+
+// WithTargetsObserver reports the execution-time auto-stop selection.
+func WithTargetsObserver(ctx context.Context, observe func(string, []volume.Consumer)) context.Context {
+	return context.WithValue(ctx, targetsObserverKey{}, observe)
+}
 
 type helperCleanupFailure struct {
 	primary error
@@ -42,6 +50,37 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 const maxStopTargets = 16
 
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
+	if spec.AutoStop {
+		result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
+		if len(spec.StopContainers) != 0 {
+			runErr = errors.New("auto stop and explicit stop targets are mutually exclusive")
+			return
+		}
+		if spec.IntentStore == nil || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+			runErr = errors.New("container stops require a locked workflow and trusted local Docker socket")
+			return
+		}
+		rows, err := volume.Discover(ctx, spec.Volume)
+		if err != nil {
+			runErr = fmt.Errorf("discover stop targets: %w", err)
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				result.Outcome = borg.Interrupted
+			}
+			return
+		}
+		seen := make(map[string]bool)
+		var targets []volume.Consumer
+		for _, row := range rows {
+			if row.Running && !seen[row.ID] {
+				seen[row.ID] = true
+				spec.StopContainers = append(spec.StopContainers, row.ID)
+				targets = append(targets, row)
+			}
+		}
+		if observe, ok := ctx.Value(targetsObserverKey{}).(func(string, []volume.Consumer)); ok {
+			observe(spec.Volume, targets)
+		}
+	}
 	if len(spec.StopContainers) == 0 {
 		result, runErr = runHelper(ctx, spec, diagnostics)
 		var helperCleanup *helperCleanupFailure
@@ -51,7 +90,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		return
 	}
 	result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
-	if len(spec.StopContainers) > maxStopTargets {
+	if !spec.AutoStop && len(spec.StopContainers) > maxStopTargets {
 		runErr = errors.New("too many stop targets")
 		return
 	}

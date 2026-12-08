@@ -7,15 +7,18 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
@@ -52,21 +55,47 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	go func() {
 		defer close(done)
 		defer stop()
-		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
-			message := progressMessage(event)
-			if message != "" {
+		var mu sync.Mutex
+		targetSummary := ""
+		send := func(message string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if targetSummary != "" {
+				message += "\n" + targetSummary
+			}
+			select {
+			case progress <- manualProgress{message}:
+			default:
+				select {
+				case <-progress:
+				default:
+				}
 				select {
 				case progress <- manualProgress{message}:
 				default:
-					select {
-					case <-progress:
-					default:
-					}
-					select {
-					case progress <- manualProgress{message}:
-					default:
-					}
 				}
+			}
+		}
+		ctx = dockerhelper.WithTargetsObserver(ctx, func(name string, rows []volume.Consumer) {
+			var names []string
+			for _, row := range rows {
+				names = append(names, config.DisplayText(row.Name)+" ("+config.DisplayText(row.ID)+")")
+			}
+			if len(names) == 0 {
+				names = append(names, "none")
+			}
+			mu.Lock()
+			if targetSummary != "" {
+				targetSummary += "\n"
+			}
+			targetSummary += "Actual auto-stop targets for " + config.DisplayText(name) + ": " + strings.Join(names, ", ")
+			mu.Unlock()
+			send("RUNNING: execution-time targets selected.")
+		})
+		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
+			message := progressMessage(event)
+			if message != "" {
+				send(message)
 			}
 			return nil
 		})
@@ -94,6 +123,11 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if r.recovery {
 			message += " " + helperRecoveryNotice
 		}
+		mu.Lock()
+		if targetSummary != "" {
+			message += "\n" + targetSummary
+		}
+		mu.Unlock()
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
@@ -190,6 +224,13 @@ func (m Model) confirmation() string {
 						targets = append(targets, config.DisplayText(target))
 					}
 					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Containers stopped by this task are restarted during task cleanup; recovery may be required.")
+				}
+				if task.Docker.AutoStop {
+					text := "Discovering current matches..."
+					if p, ok := m.volumePreview[task.Docker.Volume]; ok {
+						text = previewTargets(p)
+					}
+					rows = append(rows, "Auto-stop current running matches (point-in-time): "+text+"\nActual targets are discovered again during execution. Confirmed stops are restarted during task cleanup.")
 				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))

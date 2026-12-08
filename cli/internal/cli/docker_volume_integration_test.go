@@ -261,10 +261,17 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data", "alpine:3.22", "chmod", "777", "/data")
 	app, worker, stopped := "cairn-196-app-"+suffix, "cairn-196-worker-"+suffix, "cairn-196-stopped-"+suffix
 	for _, name := range []string{app, worker, stopped} {
-		docker("create", "--name", name, "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sleep", "3600")
+		mountSpec := "type=volume,src=" + source + ",dst=/data"
+		if name == worker {
+			mountSpec += ",readonly"
+		}
+		docker("create", "--name", name, "--mount", mountSpec, "alpine:3.22", "sleep", "3600")
 		t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
 	}
 	docker("start", app, worker)
+	unrelated := "cairn-197-unrelated-" + suffix
+	docker("run", "-d", "--name", unrelated, "alpine:3.22", "sleep", "3600")
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", unrelated).Run() })
 	base := t.TempDir()
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
@@ -298,6 +305,8 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 			t.Fatalf("after missing volume: %s running = %s, want %s", tc.name, got, tc.state)
 		}
 	}
+	// Exercise auto-stop with both read-write and read-only consumers.
+	config = strings.Replace(config, fmt.Sprintf("stop_containers: [%q, %q, %q]", app, worker, stopped), "auto_stop: true", 1)
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -405,6 +414,9 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
 				t.Fatalf("while Borg is running: %s running = %s, want false", name, got)
 			}
+		}
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", unrelated)); got != "true" {
+			t.Fatalf("unrelated container running = %s, want true", got)
 		}
 		observed = true
 		break
