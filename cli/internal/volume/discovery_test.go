@@ -1,0 +1,48 @@
+package volume
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestDiscoverSharedVolume(t *testing.T) {
+	dir := t.TempDir()
+	script := `#!/bin/sh
+case "$3" in
+volume) exit 0 ;;
+ps) printf 'one\ntwo\n' ;;
+inspect)
+ case "$6" in
+ one) printf '%s' '[{"Id":"one","Name":"/writer","State":{"Status":"running"},"Mounts":[{"Type":"volume","Name":"shared","Destination":"/data","RW":true},{"Type":"volume","Name":"other","Destination":"/other","RW":true}]}]' ;;
+ two) printf '%s' '[{"Id":"two","Name":"/reader","State":{"Status":"exited"},"Mounts":[{"Type":"volume","Name":"shared","Destination":"/data","RW":false}]}]' ;;
+ *) exit 1 ;;
+ esac ;;
+*) exit 1 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	rows, err := Discover(context.Background(), "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].Name != "reader" || rows[0].State != "exited" || rows[0].Mode != "read-only" || rows[1].Name != "writer" || rows[1].State != "running" || rows[1].Mode != "read-write" {
+		t.Fatalf("unexpected consumers: %+v", rows)
+	}
+}
+
+func TestDiscoverRejectsRemoteAndInvalidName(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "tcp://example:2375")
+	if _, err := Discover(context.Background(), "shared"); err == nil || !strings.Contains(err.Error(), "Unix socket") {
+		t.Fatalf("remote host: %v", err)
+	}
+	if _, err := Discover(context.Background(), "-bad"); err == nil {
+		t.Fatal("expected invalid volume name")
+	}
+}

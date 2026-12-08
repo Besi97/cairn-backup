@@ -17,6 +17,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
@@ -142,6 +143,26 @@ func TestDockerVolumeTaskInspector(t *testing.T) {
 		"Image: cairn:test", "Archive name: daily", "Exclude:", "*.tmp",
 		"Repository: local", "Passphrase: [redacted]", "not a snapshot",
 		"Helper cleanup is part of the task", "removal may fail or require manual recovery")
+}
+
+func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 'v', 0)
+	if cmd == nil || !m.volumeLoading {
+		t.Fatal("discovery not started")
+	}
+	next, _ := m.Update(volumeResult{job: m.volumeJob, rows: []volume.Consumer{
+		{Name: "reader", State: "exited", Mode: "read-only", Destination: "/data"},
+		{Name: "writer", State: "running", Mode: "read-write", Destination: "/data"},
+	}})
+	m = next.(Model)
+	contains(t, m, "reader", "exited", "read-only", "writer", "running", "read-write")
+	next, _ = m.Update(volumeResult{job: m.volumeJob - 1, err: errors.New("old result")})
+	if next.(Model).volumeErr != nil {
+		t.Fatal("stale result replaced current discovery")
+	}
 }
 
 func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/archive"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
@@ -68,6 +69,11 @@ type Model struct {
 	progressFrom   page
 	exiting        bool
 	interrupted    bool
+	volumeJob      int
+	volumeName     string
+	volumeLoading  bool
+	volumeRows     []volume.Consumer
+	volumeErr      error
 }
 
 // New opens Home with an already validated configuration.
@@ -106,6 +112,13 @@ func (m Model) Init() tea.Cmd { return nil }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case volumeResult:
+		if msg.job != m.volumeJob {
+			return m, nil
+		}
+		m.volumeLoading, m.volumeRows, m.volumeErr = false, msg.rows, msg.err
+		m.refresh()
+		return m, nil
 	case manualProgressWait:
 		m.runs.message = msg.message
 		m.refresh()
@@ -176,6 +189,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		switch {
+		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
+			m.volumeJob++
+			m.volumeName, m.volumeLoading = m.selectedTask().Volume, true
+			m.volumeRows, m.volumeErr = nil, nil
+			m.refresh()
+			return m, discoverVolume(m.browser.ctx, m.volumeJob, m.volumeName)
 		case key.Matches(msg, m.keys.Interrupt):
 			m.browser.stop()
 			m.history.stop()
