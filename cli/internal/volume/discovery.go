@@ -19,6 +19,17 @@ type Consumer struct {
 	Name, ID, State, Destination, Mode string
 }
 
+// DockerError keeps daemon diagnostics separate from the generic error so
+// interactive callers can choose whether it is safe to display them.
+type DockerError struct {
+	Operation string
+	Err       error
+	Stderr    string
+}
+
+func (e *DockerError) Error() string { return fmt.Sprintf("%s: %v", e.Operation, e.Err) }
+func (e *DockerError) Unwrap() error { return e.Err }
+
 // Discover returns one row per matching mount, including stopped containers.
 func Discover(ctx context.Context, name string) ([]Consumer, error) {
 	if !validName.MatchString(name) {
@@ -31,23 +42,35 @@ func Discover(ctx context.Context, name string) ([]Consumer, error) {
 	if !strings.HasPrefix(host, "unix:///") {
 		return nil, errors.New("Docker discovery requires a local Unix socket")
 	}
-	run := func(args ...string) ([]byte, error) {
-		return exec.CommandContext(ctx, "docker", append([]string{"--host", host}, args...)...).Output()
+	run := func(operation string, args ...string) ([]byte, error) {
+		out, err := exec.CommandContext(ctx, "docker", append([]string{"--host", host}, args...)...).Output()
+		if err != nil {
+			var exit *exec.ExitError
+			diagnostic := ""
+			if errors.As(err, &exit) {
+				diagnostic = strings.TrimSpace(string(exit.Stderr))
+			}
+			return nil, &DockerError{Operation: operation, Err: err, Stderr: diagnostic}
+		}
+		return out, nil
 	}
-	if _, err := run("volume", "inspect", name); err != nil {
-		return nil, fmt.Errorf("inspect Docker volume: %w", err)
+	if _, err := run("inspect Docker volume", "volume", "inspect", name); err != nil {
+		return nil, err
 	}
-	ids, err := run("ps", "-aq", "--no-trunc", "--filter", "volume="+name)
+	ids, err := run("list Docker containers", "ps", "-aq", "--no-trunc", "--filter", "volume="+name)
 	if err != nil {
-		return nil, fmt.Errorf("list Docker containers: %w", err)
+		return nil, err
 	}
 	var result []Consumer
-	// Inspect individually to avoid argument limits and fail rather than silently
-	// presenting an incomplete result if a container disappears.
-	for _, id := range strings.Fields(string(ids)) {
-		data, err := run("inspect", "--type", "container", id)
+	// Batches avoid per-container process overhead and command-line size limits.
+	// Fail the entire discovery if any container disappears during inspection.
+	names := strings.Fields(string(ids))
+	for start := 0; start < len(names); start += 128 {
+		batch := names[start:min(start+128, len(names))]
+		args := append([]string{"inspect", "--type", "container"}, batch...)
+		data, err := run("inspect Docker containers", args...)
 		if err != nil {
-			return nil, fmt.Errorf("inspect Docker container: %w", err)
+			return nil, err
 		}
 		var containers []struct {
 			ID, Name string
@@ -57,17 +80,18 @@ func Discover(ctx context.Context, name string) ([]Consumer, error) {
 				RW                      bool
 			}
 		}
-		if err := json.Unmarshal(data, &containers); err != nil || len(containers) != 1 {
+		if err := json.Unmarshal(data, &containers); err != nil || len(containers) != len(batch) {
 			return nil, errors.New("invalid Docker container inspection")
 		}
-		c := containers[0]
-		for _, mount := range c.Mounts {
-			if mount.Type == "volume" && mount.Name == name {
-				mode := "read-only"
-				if mount.RW {
-					mode = "read-write"
+		for _, c := range containers {
+			for _, mount := range c.Mounts {
+				if mount.Type == "volume" && mount.Name == name {
+					mode := "read-only"
+					if mount.RW {
+						mode = "read-write"
+					}
+					result = append(result, Consumer{strings.TrimPrefix(c.Name, "/"), c.ID, c.State.Status, mount.Destination, mode})
 				}
-				result = append(result, Consumer{strings.TrimPrefix(c.Name, "/"), c.ID, c.State.Status, mount.Destination, mode})
 			}
 		}
 	}

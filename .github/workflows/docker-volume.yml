@@ -24,3 +24,11 @@ jobs:
           CAIRN_DOCKER_TEST_REQUIRED: "1"
           CAIRN_DOCKER_TRUST_SHARED_PATHS: "1"
         run: go test -count=1 -v ./internal/cli -run '^TestDockerVolume(BackupRestore|CreationRace)$'
+      - name: Test shared volume discovery
+        working-directory: cli
+        env:
+          CAIRN_DOCKER_TEST_REQUIRED: "1"
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./internal/cli -run '^TestDockerVolumeConsumers$' | tee "$RUNNER_TEMP/volume-consumers-test.log"
+          grep -q '^--- PASS: TestDockerVolumeConsumers ' "$RUNNER_TEMP/volume-consumers-test.log"

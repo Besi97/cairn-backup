@@ -163,6 +163,12 @@ func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
 	if next.(Model).volumeErr != nil {
 		t.Fatal("stale result replaced current discovery")
 	}
+	next, _ = m.Update(volumeResult{job: m.volumeJob, err: &volume.DockerError{Operation: "inspect", Err: errors.New("failed"), Stderr: "secret\x1b[31m"}})
+	m = next.(Model)
+	contains(t, m, "Discovery failed")
+	if strings.Contains(m.View().Content, "secret") {
+		t.Fatal("Docker diagnostics exposed in TUI")
+	}
 }
 
 func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {
