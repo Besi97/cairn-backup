@@ -46,12 +46,13 @@ The volume is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
 Alternatively set `auto_stop: true` instead of `stop_containers` to discover
 running, unpaused consumers of the selected volume at execution time, including
-read-only mounts. Paused consumers are reported and left paused; the backup
-continues. The default is not to stop any containers.
-Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
-alone and attempts to restart only containers whose stop it confirmed. Restart
+read-only mounts. Consumers observed paused during discovery or the final
+recheck are reported and skipped; the backup continues. The default is not to
+stop any containers.
+Names are resolved once to Docker IDs. Cairn skips containers observed stopped
+and attempts to restart only those whose stop request succeeded. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
-failed stop skips the backup and attempts to restart earlier confirmed stops.
+failed stop skips the backup and attempts to restart earlier successful stops.
 Each restart attempt has its own 10-second deadline. Cleanup errors are
 reported separately from the backup task outcome and fail the workflow. A failure or
 ambiguous result may require manual recovery below.
@@ -59,8 +60,12 @@ ambiguous result may require manual recovery below.
 **This is not a snapshot:** other containers, host processes, or external
 actors can still start or restart containers, write to the volume, or change
 mounts and container state after discovery or during the backup, including
-unpausing a skipped consumer. State checks and stops are not atomic. Operators must
-coordinate those actors and arrange application-level quiescence if required.
+unpausing a skipped consumer. For both explicit and automatic stops, state
+checks and Docker stop requests are not atomic. Docker may report a successful
+stop even if another actor already stopped the container; Cairn may then restart
+it. If another actor pauses a container after the final check, Docker stop may
+resume and stop it. **Coordinate stack state changes during backup**, and arrange
+application-level quiescence if required.
 
 Run `cairn volume consumers application-data` to list attached containers,
 including stopped containers, with their state, mount mode and destination.
@@ -123,8 +128,9 @@ inaccessible, empty or incomplete marker may not identify all affected
 containers. Never treat a partial name or ID as an identity.
 
 States `stop_requested` and `restart_requested` mean the result is unknown,
-not that the action succeeded or failed. `stopped` means Cairn recorded its
-successful stop; `restarted` means it recorded a successful restart.
+not that the action succeeded or failed. `stopped` means Cairn recorded a
+successful stop request, not proof that it caused the stop; `restarted` means
+it recorded a successful restart request.
 `initially_stopped` was not stopped by this run. `skipped` means an auto-stop
 candidate was paused or stopped on recheck and no stop was requested by Cairn.
 A crash between a Docker

@@ -143,3 +143,91 @@ exit 0
 		})
 	}
 }
+
+// Model an independent stop after Cairn's last inspection. Docker's stop CLI
+// can then return success for the already-stopped container. This tests Cairn's
+// policy, not any particular daemon's timing or response format.
+func TestExternalStopAfterInspection(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		name := "explicit"
+		if auto {
+			name = "auto"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_STATE", filepath.Join(dir, "container-state"))
+			t.Setenv("TEST_LOG", filepath.Join(dir, "log"))
+			id := strings.Repeat("a", 64)
+			t.Setenv("ID_A", id)
+			if err := os.WriteFile(filepath.Join(dir, "container-state"), []byte("running\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			script := `#!/bin/sh
+case "$3" in
+ volume|create|rm) : ;;
+ ps) echo "$ID_A" ;;
+ inspect)
+   if [ "$4" = "--type" ]; then
+     printf '[{"Id":"%s","Name":"/app","State":{"Status":"running","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/data","RW":true}]}]' "$ID_A"
+   elif [ "$5" = '{{.State.Running}} {{.State.Paused}}' ]; then
+     echo "true false"
+   elif [ "$6" = "$ID_A" ] || [ "$6" = "app" ]; then
+     echo "$ID_A true"
+   else echo "exited 0"; fi ;;
+ stop)
+   # Simulate the independent actor winning immediately before Docker handles
+   # Cairn's stop request, which then succeeds without changing the state.
+   echo stopped > "$TEST_STATE"
+   echo "external stop; Docker stop succeeded" >> "$TEST_LOG" ;;
+ start)
+   if [ "$4" = "--attach" ]; then cat >/dev/null
+   else
+     [ "$(cat "$TEST_STATE")" = stopped ] || exit 1
+     echo "Cairn restart" >> "$TEST_LOG"
+     echo running > "$TEST_STATE"
+   fi ;;
+esac
+exit 0
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			spec := Spec{Image: "cairn:test", Volume: "data", ConfigID: strings.Repeat("d", 64), Workflow: "job", IntentStore: store,
+				AutoStop: auto, Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			if !auto {
+				spec.StopContainers = []string{"app"}
+			}
+			var events []AutoStopEvent
+			ctx := WithTargetsObserver(context.Background(), func(event AutoStopEvent) { events = append(events, event) })
+			result, primary, cleanup := RunWithCleanup(ctx, spec, &bytes.Buffer{})
+			if result.Outcome != borg.Success || primary != nil || cleanup != nil {
+				t.Fatalf("result %+v, primary %v, cleanup %v", result, primary, cleanup)
+			}
+			log, err := os.ReadFile(filepath.Join(dir, "log"))
+			if err != nil || string(log) != "external stop; Docker stop succeeded\nCairn restart\n" {
+				t.Fatalf("unexpected lifecycle: %q %v", log, err)
+			}
+			state, err := os.ReadFile(filepath.Join(dir, "container-state"))
+			if err != nil || string(state) != "running\n" {
+				t.Fatalf("final state: %q %v", state, err)
+			}
+			if auto && (len(events) != 3 || events[2].Kind != "stopped" || events[2].Consumers[0].ID != id) {
+				t.Fatalf("successful request event: %+v", events)
+			}
+			if !auto && len(events) != 0 {
+				t.Fatalf("unexpected auto-stop events: %+v", events)
+			}
+		})
+	}
+}

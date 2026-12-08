@@ -170,7 +170,7 @@ func TestDockerVolumeInspectorShowsDiscoveryAndCleanup(t *testing.T) {
 	m, _ = press(m, tea.KeyEnter, 0)
 	m, _ = press(m, tea.KeyEnter, 0)
 	detail := m.taskDetail()
-	for _, want := range []string{"Container cleanup", "restarted during task cleanup", "Volume consumers"} {
+	for _, want := range []string{"Container cleanup", "restart attempts during task cleanup", "Volume consumers", "not atomic"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("task detail missing %q: %s", want, detail)
 		}
@@ -201,7 +201,8 @@ func TestAutoStopConfirmationDiscovery(t *testing.T) {
 	next, _ := m.Update(cmd())
 	m = next.(Model)
 	text := m.confirmation()
-	if !strings.Contains(text, "reader") || !strings.Contains(text, "Paused consumers left untouched: paused") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") {
+	if !strings.Contains(text, "reader") || !strings.Contains(text, "Observed paused in preview: paused") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") ||
+		!strings.Contains(text, "observed paused at discovery or recheck are skipped") || !strings.Contains(text, "external stop") || !strings.Contains(text, "may resume") {
 		t.Fatalf("unexpected preview: %s", text)
 	}
 }

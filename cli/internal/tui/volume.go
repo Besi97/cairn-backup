@@ -122,7 +122,7 @@ func previewTargets(p volumePreview) string {
 	if len(paused) == 0 {
 		paused = append(paused, "none")
 	}
-	return "running candidates: " + strings.Join(names, ", ") + "\nPaused consumers left untouched: " + strings.Join(paused, ", ")
+	return "running candidates: " + strings.Join(names, ", ") + "\nObserved paused in preview: " + strings.Join(paused, ", ")
 }
 
 func (m *Model) stopVolume() {

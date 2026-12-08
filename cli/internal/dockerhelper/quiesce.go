@@ -21,7 +21,7 @@ import (
 
 type targetsObserverKey struct{}
 
-// AutoStopEvent distinguishes discovery from confirmed Docker actions.
+// AutoStopEvent distinguishes discovery from successful Docker stop requests.
 type AutoStopEvent struct {
 	Volume    string
 	Kind      string // candidates, paused, or stopped

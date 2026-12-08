@@ -237,14 +237,17 @@ func (m Model) confirmation() string {
 					for _, target := range task.Docker.StopContainers {
 						targets = append(targets, config.DisplayText(target))
 					}
-					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Containers stopped by this task are restarted during task cleanup; recovery may be required.")
+					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Successful stop requests are followed by restart attempts during task cleanup; recovery may be required.")
 				}
 				if task.Docker.AutoStop {
 					text := "Discovering current matches..."
 					if p, ok := m.volumePreview[task.Docker.Volume]; ok {
 						text = previewTargets(p)
 					}
-					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Confirmed stops are restarted during task cleanup.")
+					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Containers observed paused at discovery or recheck are skipped. Successful stop requests are followed by restart attempts during task cleanup.")
+				}
+				if task.Docker.AutoStop || len(task.Docker.StopContainers) > 0 {
+					rows = append(rows, "Coordinate stack changes during backup. Docker may report success after an external stop, causing Cairn to attempt a restart; Docker stop may resume a container paused after the check.")
 				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))

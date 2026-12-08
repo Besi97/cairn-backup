@@ -120,7 +120,7 @@ func (m Model) taskDetail() string {
 	if t.Type == "docker_volume_backup" {
 		detail += "\n\n" + section("Docker helper", "Backs up the live volume, not a snapshot. Helper cleanup is part of the task; removal may fail or require manual recovery.")
 		if len(t.StopContainers) > 0 || t.AutoStop {
-			detail += "\n\n" + section("Container cleanup", "Targets stopped by this task are restarted during task cleanup; recovery may be required.")
+			detail += "\n\n" + section("Container cleanup", "Successful stop requests are followed by restart attempts during task cleanup; recovery may be required. Coordinate external state changes: checks and Docker stops are not atomic.")
 		}
 		detail += "\n\n" + section("Volume consumers", m.volumeDetails(t.Volume))
 	}
