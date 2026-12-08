@@ -13,10 +13,18 @@ import (
 
 type volumeResult struct {
 	job     int
+	kind    volumeJobKind
 	rows    []volume.Consumer
 	err     error
 	preview map[string]volumePreview
 }
+
+type volumeJobKind uint8
+
+const (
+	volumeInspector volumeJobKind = iota
+	volumeConfirmation
+)
 
 type volumePreview struct {
 	rows []volume.Consumer
@@ -95,7 +103,7 @@ func (d *volumeDiscovery) startPreview(id int, names []string) tea.Cmd {
 			rows, err := d.source(ctx, name)
 			results[name] = volumePreview{rows: rows, err: err}
 		}
-		job.result <- volumeResult{job: id, preview: results}
+		job.result <- volumeResult{job: id, kind: volumeConfirmation, preview: results}
 	}()
 	return func() tea.Msg { return <-job.result }
 }
@@ -130,7 +138,9 @@ func (m *Model) stopVolume() {
 	if m.volumeLoading {
 		m.volumeJob++
 		m.volumeLoading = false
-		m.volumeName = ""
+		if m.volumeJobKind == volumeInspector {
+			m.volumeName = ""
+		}
 	}
 }
 
@@ -139,7 +149,7 @@ func (m Model) volumeDetails(name string) string {
 	if m.volumeName != name {
 		return prompt
 	}
-	if m.volumeLoading {
+	if m.volumeLoading && m.volumeJobKind == volumeInspector {
 		return "Discovering containers..."
 	}
 	if m.volumeErr != nil {

@@ -70,6 +70,7 @@ type Model struct {
 	exiting         bool
 	interrupted     bool
 	volumeJob       int
+	volumeJobKind   volumeJobKind
 	volumeName      string
 	volumeLoading   bool
 	volumeRows      []volume.Consumer
@@ -133,12 +134,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case volumeResult:
-		if msg.job != m.volumeJob {
+		if msg.job != m.volumeJob || msg.kind != m.volumeJobKind || !m.volumeLoading {
 			return m, nil
 		}
-		m.volumeLoading, m.volumeRows, m.volumeErr = false, msg.rows, msg.err
-		if msg.preview != nil {
+		m.volumeLoading = false
+		if msg.kind == volumeConfirmation {
 			m.volumePreview = msg.preview
+		} else {
+			m.volumeRows, m.volumeErr = msg.rows, msg.err
 		}
 		m.refresh()
 		return m, nil
@@ -217,6 +220,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
 			m.volumeJob++
+			m.volumeJobKind = volumeInspector
 			m.volumeName, m.volumeLoading = m.selectedTask().Volume, true
 			m.volumeRows, m.volumeErr = nil, nil
 			m.refresh()
@@ -265,6 +269,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			if len(names) > 0 {
 				m.volumeJob++
+				m.volumeJobKind = volumeConfirmation
 				m.volumeLoading, m.volumePreview = true, nil
 				m.refresh()
 				return m, m.volumeDiscovery.startPreview(m.volumeJob, names)
