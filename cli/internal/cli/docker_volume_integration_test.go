@@ -241,7 +241,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatal("integration test requires a local Unix-socket daemon")
 	}
 	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	docker := func(args ...string) string {
 		t.Helper()
@@ -338,7 +338,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	lockName := "cairn-196-lock-" + suffix
 	docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
 		"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
-		image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 120")
+		image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 240")
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
 	lockReady := false
 	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
@@ -350,7 +350,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	if !lockReady {
 		t.Fatal("Borg lock holder did not become ready")
 	}
-	cancelConfig := strings.Replace(config, "archive_name: test", "archive_name: cancel-test, lock_wait: 120", 1)
+	cancelConfig := strings.Replace(config, "archive_name: test", "archive_name: cancel-test, lock_wait: 180", 1)
 	if err := os.WriteFile(path, []byte(cancelConfig), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -370,8 +370,10 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		}
 	}()
 	var helper string
+	var lastObservation string
 	observed := false
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	// Docker's default stop grace period can consume ten seconds per target.
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
 		select {
 		case code := <-done:
 			finished = true
@@ -380,6 +382,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		}
 		markers, _ := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
 		if len(markers) != 1 {
+			lastObservation = fmt.Sprintf("intent markers: %d", len(markers))
 			continue
 		}
 		raw, err := os.ReadFile(markers[0])
@@ -393,6 +396,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 			continue
 		}
 		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "args").CombinedOutput()
+		lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
 		if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
 			continue
 		}
@@ -406,7 +410,10 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		break
 	}
 	if !observed {
-		t.Fatal("did not observe a running Borg create in the Docker helper")
+		cancelRun(nil)
+		code := <-done
+		finished = true
+		t.Fatalf("did not observe a running Borg create in the Docker helper: %s; exit=%d stderr=%s", lastObservation, code, &stderr)
 	}
 	cancelRun(cancellation.Signal(syscall.SIGINT))
 	code := <-done
