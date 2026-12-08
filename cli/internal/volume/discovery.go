@@ -2,6 +2,7 @@
 package volume
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/Besi97/cairn-backup/cli/internal/borg"
 )
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
@@ -52,14 +55,16 @@ func Discover(ctx context.Context, name string) ([]Consumer, error) {
 		return nil, errors.New("Docker discovery requires a local Unix socket")
 	}
 	run := func(operation string, args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "docker", append([]string{"--host", host}, args...)...)
+		cmd := exec.Command("docker", append([]string{"--host", host}, args...)...)
+		var out bytes.Buffer
+		cmd.Stdout = &out
 		// Arbitrary daemon output may contain credentials; don't expose it.
 		cmd.Stderr = io.Discard
-		out, err := cmd.Output()
+		err := borg.RunOwnedProcess(ctx, cmd)
 		if err != nil {
 			return nil, &DockerError{Operation: operation, Err: errors.Join(err, ctx.Err())}
 		}
-		return out, nil
+		return out.Bytes(), nil
 	}
 	if _, err := run("inspect Docker volume", "volume", "inspect", name); err != nil {
 		return nil, err

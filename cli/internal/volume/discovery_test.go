@@ -85,6 +85,58 @@ func TestDiscoverCanceled(t *testing.T) {
 		t.Fatal("Docker command did not stop")
 	}
 }
+
+func TestDiscoverCancellationWithInheritedStdout(t *testing.T) {
+	dir := t.TempDir()
+	// The child retains stdout. The leader reaps it on TERM, making the
+	// cleanup observable; the finite sleep also bounds cleanup if the test fails.
+	script := `#!/bin/sh
+sleep 10 &
+child=$!
+trap 'wait "$child"; : > "$REAPED"; exit 0' TERM INT
+: > "$READY"
+wait "$child"
+`
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	ready, reaped := filepath.Join(dir, "ready"), filepath.Join(dir, "reaped")
+	t.Setenv("READY", ready)
+	t.Setenv("REAPED", reaped)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	var result error
+	go func() { _, result = Discover(ctx, "shared"); close(done) }()
+	t.Cleanup(func() {
+		cancel()
+		<-done // the child exits naturally after 10s even on regression
+	})
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Docker command did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+		if !errors.Is(result, context.Canceled) {
+			t.Fatalf("expected canceled error, got %v", result)
+		}
+		if _, err := os.Stat(reaped); err != nil {
+			t.Fatalf("child was not stopped and reaped by its parent: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("discovery hung on inherited stdout")
+	}
+}
+
 func TestDiscoverBatches(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh
