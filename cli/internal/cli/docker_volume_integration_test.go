@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -332,8 +333,99 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 			t.Fatalf("after failed backup: %s running = %s, want %s", tc.name, got, tc.state)
 		}
 	}
-	// Intercept only the restart of this test's own container; all other
-	// operations go to the real Docker CLI and daemon.
+	// Hold a real Borg repository lock so the real helper remains active while
+	// we inspect the stopped targets and cancel its waiting Borg process.
+	lockName := "cairn-196-lock-" + suffix
+	docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
+		"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
+		image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 120")
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
+	lockReady := false
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if strings.Contains(docker("logs", lockName), "LOCKED") {
+			lockReady = true
+			break
+		}
+	}
+	if !lockReady {
+		t.Fatal("Borg lock holder did not become ready")
+	}
+	cancelConfig := strings.Replace(config, "archive_name: test", "archive_name: cancel-test, lock_wait: 120", 1)
+	if err := os.WriteFile(path, []byte(cancelConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	stdout.Reset()
+	stderr.Reset()
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(cancelCtx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
+	}()
+	finished := false
+	defer func() {
+		if !finished {
+			cancelRun(nil)
+			<-done
+		}
+	}()
+	var helper string
+	observed := false
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		select {
+		case code := <-done:
+			finished = true
+			t.Fatalf("workflow exited before running helper was observed: code=%d stderr=%s", code, &stderr)
+		default:
+		}
+		markers, _ := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+		if len(markers) != 1 {
+			continue
+		}
+		raw, err := os.ReadFile(markers[0])
+		if err != nil {
+			continue
+		}
+		var record struct {
+			Helper string `json:"helper"`
+		}
+		if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
+			continue
+		}
+		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "args").CombinedOutput()
+		if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
+			continue
+		}
+		helper = record.Helper
+		for _, name := range []string{app, worker, stopped} {
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
+				t.Fatalf("while Borg is running: %s running = %s, want false", name, got)
+			}
+		}
+		observed = true
+		break
+	}
+	if !observed {
+		t.Fatal("did not observe a running Borg create in the Docker helper")
+	}
+	cancelRun(cancellation.Signal(syscall.SIGINT))
+	code := <-done
+	finished = true
+	if code != 130 {
+		t.Fatalf("cancelled helper: code=%d stderr=%s", code, &stderr)
+	}
+	if out := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+helper+"$", "--format", "{{.Names}}")); out != "" {
+		t.Fatalf("helper still exists after cancellation: %s", out)
+	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("after cancellation: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
+	docker("rm", "-f", lockName)
+
+	// Inject a Docker CLI failure for one restart; this is not a daemon-side
+	// restart failure. All other operations use the real CLI and daemon.
 	realDocker, err := exec.LookPath("docker")
 	if err != nil {
 		t.Fatal(err)
@@ -344,10 +436,6 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapper := fmt.Sprintf(`#!/bin/sh
-if [ "$TEST_DOCKER_MODE" = cancel ] && [ "$3" = start ] && [ "$4" = --attach ]; then
-  printf 'TEST-HELPER-ATTACH\n' >&2
-  exec sleep 30
-fi
 if [ "$TEST_DOCKER_MODE" = restart ] && [ "$3" = start ] && [ "$4" = '%s' ]; then exit 1; fi
 exec %q "$@"
 `, appID, realDocker)
@@ -355,21 +443,6 @@ exec %q "$@"
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
-	t.Setenv("TEST_DOCKER_MODE", "cancel")
-	cancelCtx, cancelRun := context.WithCancelCause(ctx)
-	stdout.Reset()
-	stderr.Reset()
-	if code := Run(cancelCtx, []string{"workflow", "run", "backup", "--config", path}, &stdout,
-		cancelOnText{&stderr, "TEST-HELPER-ATTACH", func() { cancelRun(cancellation.Signal(syscall.SIGINT)) }}, "test"); code != 130 {
-		cancelRun(nil)
-		t.Fatalf("cancelled helper: code=%d stderr=%s", code, &stderr)
-	}
-	cancelRun(nil)
-	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
-		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
-			t.Fatalf("after cancellation: %s running = %s, want %s", tc.name, got, tc.state)
-		}
-	}
 	t.Setenv("TEST_DOCKER_MODE", "restart")
 	if err := os.WriteFile(path, []byte(strings.Replace(config, "archive_name: test", "archive_name: restart-failure", 1)), 0600); err != nil {
 		t.Fatal(err)

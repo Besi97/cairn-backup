@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"syscall"
@@ -20,6 +21,68 @@ import (
 
 func event(id string, seq uint64, kind lifecycle.Kind) lifecycle.Event {
 	return lifecycle.Event{RunID: id, Sequence: seq, Time: time.Now().UTC(), Source: lifecycle.Manual, Kind: kind}
+}
+
+func TestTaskCleanupSnapshotUpgradeAndDowngrade(t *testing.T) {
+	s, dir := store(t)
+	old := `{"version":1,"runs":[{"run_id":"old","source":"manual","scheduled_at":"0001-01-01T00:00:00Z","first_observed":"2025-01-01T00:00:00Z","last_observed":"2025-01-01T00:00:00Z","sequence":1,"incomplete":true,"tasks":{"success":0,"warning":0,"failure":0,"interrupted":0,"skipped":0}}]}`
+	path := filepath.Join(dir, "runs.json")
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := s.List()
+	if err != nil || len(runs) != 1 || runs[0].TaskCleanupFailures != 0 {
+		t.Fatalf("upgrade read: %+v %v", runs, err)
+	}
+	// Model the previous strict decoder with every previous Summary field,
+	// excluding only the new field. The old reader did not ignore additions.
+	typ := reflect.TypeOf(Summary{})
+	fields := make([]reflect.StructField, 0, typ.NumField()-1)
+	for i := 0; i < typ.NumField(); i++ {
+		if f := typ.Field(i); f.Name != "TaskCleanupFailures" {
+			fields = append(fields, f)
+		}
+	}
+	oldSnapshot := reflect.StructOf([]reflect.StructField{
+		{Name: "Version", Type: reflect.TypeOf(int(0)), Tag: `json:"version"`},
+		{Name: "Runs", Type: reflect.SliceOf(reflect.StructOf(fields)), Tag: `json:"runs"`},
+	})
+	decodeOld := func(raw []byte) error {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(reflect.New(oldSnapshot).Interface())
+	}
+	if err := decodeOld([]byte(old)); err != nil {
+		t.Fatalf("old reader rejected old snapshot: %v", err)
+	}
+	started := event("old", 2, lifecycle.TaskStarted)
+	started.Stage, started.Task = 1, 1
+	if err := s.Observe(started); err != nil {
+		t.Fatal(err)
+	}
+	withoutFailure, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeOld(withoutFailure); err != nil {
+		t.Fatalf("old reader rejected zero-count snapshot: %v", err)
+	}
+	e := event("old", 3, lifecycle.TaskCleanupFailed)
+	e.Stage, e.Task, e.Outcome = 1, 1, lifecycle.Failure
+	if err := s.Observe(e); err != nil {
+		t.Fatal(err)
+	}
+	runs, err = s.List()
+	if err != nil || len(runs) != 1 || runs[0].TaskCleanupFailures != 1 {
+		t.Fatalf("upgraded snapshot: %+v %v", runs, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeOld(raw); err == nil || !strings.Contains(err.Error(), "task_cleanup_failures") {
+		t.Fatalf("old reader did not reject extension: %v", err)
+	}
 }
 
 func TestCommandOperationsAccepted(t *testing.T) {
