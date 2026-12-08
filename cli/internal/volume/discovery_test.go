@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -48,6 +49,21 @@ func TestDiscoverCancellation(t *testing.T) {
 	_, err := Discover(ctx, "shared")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("discovery did not stop on cancellation: %v", err)
+	}
+}
+
+func TestDiscoverPreservesSelectedFailure(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failure := errors.New("command failed")
+	_, err := discover(ctx, "shared", func(context.Context, *exec.Cmd) error {
+		// The runner has selected failure; cancellation arrives during cleanup.
+		cancel()
+		return failure
+	})
+	if !errors.Is(err, failure) || errors.Is(err, context.Canceled) {
+		t.Fatalf("selected failure changed by later cancellation: %v", err)
 	}
 }
 

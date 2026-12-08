@@ -44,6 +44,10 @@ func (e *DockerError) Unwrap() error { return e.Err }
 
 // Discover returns one row per matching mount, including stopped containers.
 func Discover(ctx context.Context, name string) ([]Consumer, error) {
+	return discover(ctx, name, borg.RunOwnedProcess)
+}
+
+func discover(ctx context.Context, name string, runOwned func(context.Context, *exec.Cmd) error) ([]Consumer, error) {
 	if !validName.MatchString(name) {
 		return nil, errors.New("invalid Docker volume name")
 	}
@@ -60,9 +64,9 @@ func Discover(ctx context.Context, name string) ([]Consumer, error) {
 		cmd.Stdout = &out
 		// Arbitrary daemon output may contain credentials; don't expose it.
 		cmd.Stderr = io.Discard
-		err := borg.RunOwnedProcess(ctx, cmd)
+		err := runOwned(ctx, cmd)
 		if err != nil {
-			return nil, &DockerError{Operation: operation, Err: errors.Join(err, ctx.Err())}
+			return nil, &DockerError{Operation: operation, Err: err}
 		}
 		return out.Bytes(), nil
 	}
