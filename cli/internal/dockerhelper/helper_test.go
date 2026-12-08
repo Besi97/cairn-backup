@@ -8,12 +8,139 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 )
+
+type readyWriter struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (w *readyWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("helper-started")) {
+		w.once.Do(func() { close(w.ready) })
+	}
+	return len(p), nil
+}
+
+func TestStartCleanupFailurePreservesCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name, cleanup string
+		cancel        bool
+	}{
+		{"canceled removal", "remove", true},
+		{"canceled intent clear", "clear", true},
+		{"failed removal", "remove", false},
+		{"failed intent clear", "clear", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_CLEANUP", tc.cleanup)
+			t.Setenv("TEST_STATE", filepath.Join(dir, "state", "cairn-helper-intents"))
+			if tc.cancel {
+				t.Setenv("TEST_WAIT", "1")
+			} else {
+				t.Setenv("TEST_WAIT", "0")
+			}
+			script := `#!/bin/sh
+case "$3" in
+  volume|create) exit 0 ;;
+  start)
+    if [ "$TEST_WAIT" = 1 ]; then
+      printf 'helper-started\n' >&2
+      exec sleep 30
+    fi
+    exit 2 ;;
+  inspect) echo "exited 2"; exit 0 ;;
+  rm)
+    if [ "$TEST_CLEANUP" = remove ]; then exit 1; fi
+    for marker in "$TEST_STATE"/*.intent; do
+      rm "$marker" || exit 3
+      mkdir "$marker" || exit 3
+      touch "$marker/keep" || exit 3
+    done
+    exit 0 ;;
+esac
+exit 2
+`
+			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := strings.Repeat("a", 64)
+			spec := Spec{Image: "image", Volume: "data", ConfigID: id, Workflow: "job", IntentStore: store,
+				Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			output := &readyWriter{ready: make(chan struct{})}
+			type response struct {
+				result borg.Result
+				err    error
+			}
+			done := make(chan response, 1)
+			go func() {
+				result, err := Run(ctx, spec, output)
+				done <- response{result, err}
+			}()
+			if tc.cancel {
+				select {
+				case <-output.ready:
+					cancel()
+				case <-time.After(10 * time.Second):
+					t.Fatal("docker start did not begin")
+				}
+			}
+			var got response
+			select {
+			case got = <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatal("helper did not finish")
+			}
+			want := borg.Failure
+			if tc.cancel {
+				want = borg.Interrupted
+			}
+			if got.result.Outcome != want || got.err == nil {
+				t.Fatalf("outcome %+v, error %v", got.result, got.err)
+			}
+			var secondary *borg.SecondaryError
+			if tc.cancel && (!errors.Is(got.err, context.Canceled) || !errors.As(got.err, &secondary)) {
+				t.Fatalf("missing cancellation or cleanup diagnostic: %v", got.err)
+			}
+			if !tc.cancel && errors.As(got.err, &secondary) {
+				t.Fatalf("ordinary failure marked secondary: %v", got.err)
+			}
+			if gotUnsafe := errors.Is(got.err, borg.ErrProcessGroupNotStopped); gotUnsafe != (tc.cleanup == "remove") {
+				t.Fatalf("unsafe cleanup sentinel = %v: %v", gotUnsafe, got.err)
+			}
+			wantDiagnostic := "remove Docker helper"
+			if tc.cleanup == "clear" {
+				wantDiagnostic = "remove helper intent"
+			}
+			if !strings.Contains(got.err.Error(), wantDiagnostic) {
+				t.Fatalf("missing cleanup diagnostic: %v", got.err)
+			}
+			if !errors.Is(store.CheckConfig(id), helperintent.ErrUncertain) {
+				t.Fatal("failed cleanup must retain a blocking intent")
+			}
+		})
+	}
+}
 
 func TestLifecycleAndUncertainCleanup(t *testing.T) {
 	dir := t.TempDir()

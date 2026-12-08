@@ -272,6 +272,7 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	start := exec.Command("docker", "--host", host, "start", "--attach", "--interactive", name)
 	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, diagnostics
 	runErr := borg.RunOwnedProcess(ctx, start)
+	interrupted := ctx.Err() != nil && borg.IsCancellation(runErr)
 	// Removal has an independent deadline even after the workflow is cancelled.
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -289,12 +290,19 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	remove := exec.Command("docker", "--host", host, "rm", "--force", name)
 	remove.Stdout, remove.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
-		return failure, errors.Join(runErr, fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped)
+		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped)
+		if interrupted {
+			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: cleanupErr})
+		}
+		return failure, errors.Join(runErr, cleanupErr)
 	}
 	if err := intent.Clear(); err != nil {
+		if interrupted {
+			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: err})
+		}
 		return failure, errors.Join(runErr, err)
 	}
-	if ctx.Err() != nil && borg.IsCancellation(runErr) {
+	if interrupted {
 		return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, runErr
 	}
 	if errors.Is(runErr, borg.ErrProcessGroupNotStopped) {

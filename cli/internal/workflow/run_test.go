@@ -88,9 +88,13 @@ func TestCancellationRetainsCleanupFailure(t *testing.T) {
 		cancel()
 		return borg.Result{Outcome: borg.Interrupted}, errors.Join(ctx.Err(), borg.ErrProcessGroupNotStopped)
 	})
-	result, err := (Executor{Runner: runner}).Run(ctx, Plan{Stages: [][]Task{{{Type: "backup"}}}})
+	cleanup := Task{Type: "command", Command: &Command{Program: "sh", Args: []string{"-c", "exit 0"}, Timeout: time.Second}}
+	result, err := (Executor{Runner: runner}).Run(ctx, Plan{Stages: [][]Task{{{Type: "backup"}}}, OnFailure: []Task{cleanup}, Finally: []Task{cleanup}})
 	if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) || !errors.Is(err, borg.ErrProcessGroupNotStopped) {
 		t.Fatalf("result=%+v err=%v", result, err)
+	}
+	if len(result.Cleanup) != 0 || !strings.Contains(err.Error(), "cleanup skipped") {
+		t.Fatalf("unsafe cleanup was not blocked: result=%+v err=%v", result, err)
 	}
 }
 
