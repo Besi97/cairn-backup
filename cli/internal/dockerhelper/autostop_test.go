@@ -11,11 +11,10 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
-	"github.com/Besi97/cairn-backup/cli/internal/volume"
 )
 
 func TestAutoStopDiscovery(t *testing.T) {
-	for _, mode := range []string{"success", "discovery-fail", "cancel"} {
+	for _, mode := range []string{"success", "only-paused", "discovery-fail", "cancel", "race-paused", "race-stopped", "recheck-fail", "stop-fail"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			t.Setenv("HOME", dir)
@@ -34,13 +33,25 @@ func TestAutoStopDiscovery(t *testing.T) {
 echo "$*" >> "$TEST_LOG"
 case "$3" in
  volume) [ "$TEST_MODE" = discovery-fail ] && exit 1 ;;
- ps) echo "$ID_A $ID_B $ID_C" ;;
+ ps) if [ "$TEST_MODE" = only-paused ]; then echo "$ID_B"; else echo "$ID_A $ID_B $ID_C"; fi ;;
  inspect)
    if [ "$4" = "--type" ]; then
+     if [ "$TEST_MODE" = only-paused ]; then
+       printf '[{"Id":"%s","Name":"/b","State":{"Status":"paused","Running":true,"Paused":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/b","RW":false}]}]' "$ID_B"
+     else
      printf '[{"Id":"%s","Name":"/a","State":{"Status":"running","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/a","RW":true},{"Type":"volume","Name":"data","Destination":"/again","RW":false}]},{"Id":"%s","Name":"/b","State":{"Status":"paused","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/b","RW":false}]},{"Id":"%s","Name":"/c","State":{"Status":"exited","Running":false},"Mounts":[{"Type":"volume","Name":"data","Destination":"/c","RW":true}]}]' "$ID_A" "$ID_B" "$ID_C"
+     fi
+   elif [ "$5" = '{{.State.Running}} {{.State.Paused}}' ]; then
+     case "$TEST_MODE" in
+       race-paused) echo "true true" ;;
+       race-stopped) echo "false false" ;;
+       recheck-fail) exit 1 ;;
+       *) echo "true false" ;;
+     esac
    elif [ "$4" = "--format" ] && [ "$6" = "$ID_A" -o "$6" = "$ID_B" ]; then
      echo "$6 true"
    else echo "exited 0"; fi ;;
+ stop) [ "$TEST_MODE" = stop-fail ] && exit 1 ;;
  start) [ "$4" = "--attach" ] && cat >/dev/null ;;
 esac
 exit 0
@@ -55,43 +66,79 @@ exit 0
 			defer store.Close()
 			spec := Spec{Image: "cairn:test", Volume: "data", ConfigID: strings.Repeat("d", 64), Workflow: "job", IntentStore: store, AutoStop: true, Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
 			ctx := context.Background()
-			var got []volume.Consumer
-			ctx = WithTargetsObserver(ctx, func(_ string, rows []volume.Consumer) { got = rows })
+			var events []AutoStopEvent
+			ctx = WithTargetsObserver(ctx, func(event AutoStopEvent) { events = append(events, event) })
 			if mode == "cancel" {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithCancel(ctx)
 				cancel()
 			}
-			result, primary, cleanup := RunWithCleanup(ctx, spec, &bytes.Buffer{})
-			if mode != "success" {
-				if primary == nil || cleanup != nil {
+			var diagnostics bytes.Buffer
+			result, primary, cleanup := RunWithCleanup(ctx, spec, &diagnostics)
+			if mode == "cancel" || mode == "discovery-fail" || mode == "recheck-fail" || mode == "stop-fail" {
+				if primary == nil || (cleanup != nil && mode != "stop-fail") {
 					t.Fatalf("result %+v: %v %v", result, primary, cleanup)
 				}
 				if mode == "cancel" && (result.Outcome != borg.Interrupted || !errors.Is(primary, context.Canceled)) {
 					t.Fatalf("cancellation: %+v %v", result, primary)
 				}
-				if errors.Is(store.CheckConfig(spec.ConfigID), helperintent.ErrUncertain) {
+				if mode != "stop-fail" && errors.Is(store.CheckConfig(spec.ConfigID), helperintent.ErrUncertain) {
 					t.Fatal("discovery created marker")
+				}
+				for _, event := range events {
+					if event.Kind == "stopped" {
+						t.Fatal("reported unconfirmed stop")
+					}
+				}
+				if mode == "discovery-fail" || mode == "cancel" || mode == "recheck-fail" {
+					log, _ := os.ReadFile(filepath.Join(dir, "log"))
+					if strings.Contains(string(log), " stop ") || strings.Contains(string(log), " start ") || strings.Contains(string(log), " create ") {
+						t.Fatalf("failure changed containers: %s", log)
+					}
 				}
 				return
 			}
 			if primary != nil || cleanup != nil || result.Outcome != borg.Success {
 				t.Fatalf("result %+v: %v %v", result, primary, cleanup)
 			}
-			if len(got) != 2 || got[0].ID != a || got[1].ID != b || got[1].Mode != "read-only" {
-				t.Fatalf("targets: %+v", got)
+			expectedCandidates := 1
+			if mode == "only-paused" {
+				expectedCandidates = 0
+			}
+			if len(events) < 2 || events[0].Kind != "candidates" || len(events[0].Consumers) != expectedCandidates ||
+				events[1].Kind != "paused" || len(events[1].Consumers) != 1 || events[1].Consumers[0].ID != b {
+				t.Fatalf("events: %+v", events)
+			}
+			if expectedCandidates == 1 && events[0].Consumers[0].ID != a {
+				t.Fatalf("candidates: %+v", events)
+			}
+			if !strings.Contains(diagnostics.String(), "skipped paused container b") {
+				t.Fatalf("paused not reported: %s", &diagnostics)
 			}
 			log, err := os.ReadFile(filepath.Join(dir, "log"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			for _, id := range []string{a, b} {
-				if strings.Count(string(log), " stop "+id) != 1 || strings.Count(string(log), " start "+id) != 1 {
-					t.Fatalf("incorrect lifecycle: %s", log)
+			want := 0
+			if mode == "success" {
+				want = 1
+			}
+			if strings.Count(string(log), " stop "+a) != want || strings.Count(string(log), " start "+a) != want {
+				t.Fatalf("incorrect lifecycle: %s", log)
+			}
+			for _, id := range []string{b, c} {
+				if strings.Contains(string(log), " stop "+id) || strings.Contains(string(log), " start "+id) {
+					t.Fatalf("paused or stopped consumer changed: %s", log)
 				}
 			}
-			if strings.Contains(string(log), " stop "+c) || strings.Contains(string(log), " start "+c) {
-				t.Fatalf("stopped consumer changed: %s", log)
+			if mode == "success" && (len(events) != 3 || events[2].Kind != "stopped" || events[2].Consumers[0].ID != a) {
+				t.Fatalf("confirmed stop: %+v", events)
+			}
+			if mode == "race-paused" && (len(events) != 3 || events[2].Kind != "paused" || events[2].Consumers[0].ID != a) {
+				t.Fatalf("paused race: %+v", events)
+			}
+			if mode == "race-stopped" && len(events) != 2 {
+				t.Fatalf("false action reported: %+v", events)
 			}
 		})
 	}

@@ -14,14 +14,21 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/config"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
 )
 
 type targetsObserverKey struct{}
 
-// WithTargetsObserver reports the execution-time auto-stop selection.
-func WithTargetsObserver(ctx context.Context, observe func(string, []volume.Consumer)) context.Context {
+// AutoStopEvent distinguishes discovery from confirmed Docker actions.
+type AutoStopEvent struct {
+	Volume    string
+	Kind      string // candidates, paused, or stopped
+	Consumers []volume.Consumer
+}
+
+func WithTargetsObserver(ctx context.Context, observe func(AutoStopEvent)) context.Context {
 	return context.WithValue(ctx, targetsObserverKey{}, observe)
 }
 
@@ -50,6 +57,17 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 const maxStopTargets = 16
 
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
+	consumers := make(map[string]volume.Consumer)
+	report := func(kind string, rows []volume.Consumer) {
+		if kind == "paused" {
+			for _, row := range rows {
+				fmt.Fprintf(diagnostics, "Auto-stop skipped paused container %s (%s)\n", config.DisplayText(row.Name), config.DisplayText(row.ID))
+			}
+		}
+		if observe, ok := ctx.Value(targetsObserverKey{}).(func(AutoStopEvent)); ok {
+			observe(AutoStopEvent{Volume: spec.Volume, Kind: kind, Consumers: rows})
+		}
+	}
 	if spec.AutoStop {
 		result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
 		if len(spec.StopContainers) != 0 {
@@ -69,17 +87,21 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			return
 		}
 		seen := make(map[string]bool)
-		var targets []volume.Consumer
+		var targets, paused []volume.Consumer
 		for _, row := range rows {
-			if row.Running && !seen[row.ID] {
+			if !seen[row.ID] && (row.Running || row.Paused) {
 				seen[row.ID] = true
-				spec.StopContainers = append(spec.StopContainers, row.ID)
-				targets = append(targets, row)
+				consumers[row.ID] = row
+				if row.Paused {
+					paused = append(paused, row)
+				} else {
+					spec.StopContainers = append(spec.StopContainers, row.ID)
+					targets = append(targets, row)
+				}
 			}
 		}
-		if observe, ok := ctx.Value(targetsObserverKey{}).(func(string, []volume.Consumer)); ok {
-			observe(spec.Volume, targets)
-		}
+		report("candidates", targets)
+		report("paused", paused)
 	}
 	if len(spec.StopContainers) == 0 {
 		result, runErr = runHelper(ctx, spec, diagnostics)
@@ -214,6 +236,33 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		if target.State != "running" {
 			continue
 		}
+		if spec.AutoStop {
+			var out bytes.Buffer
+			cmd := exec.Command("docker", "--host", host, "inspect", "--format", "{{.State.Running}} {{.State.Paused}}", target.ID)
+			cmd.Stdout, cmd.Stderr = &out, diagnostics
+			if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
+				runErr = fmt.Errorf("recheck stop target: %w", runErr)
+				if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
+					result.Outcome = borg.Interrupted
+				}
+				return
+			}
+			fields := strings.Fields(out.String())
+			if len(fields) != 2 || (fields[0] != "true" && fields[0] != "false") || (fields[1] != "true" && fields[1] != "false") {
+				runErr = errors.New("invalid Docker target state")
+				return
+			}
+			if fields[0] == "false" || fields[1] == "true" {
+				target.State = "skipped"
+				if runErr = intent.WriteRecord(record); runErr != nil {
+					return
+				}
+				if fields[1] == "true" {
+					report("paused", []volume.Consumer{consumers[target.ID]})
+				}
+				continue
+			}
+		}
 		target.State = "stop_requested"
 		if runErr = intent.WriteRecord(record); runErr != nil {
 			return
@@ -230,6 +279,9 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		target.State = "stopped"
 		if runErr = intent.WriteRecord(record); runErr != nil {
 			return
+		}
+		if spec.AutoStop {
+			report("stopped", []volume.Consumer{consumers[target.ID]})
 		}
 	}
 	result, runErr = runHelper(ctx, spec, diagnostics)

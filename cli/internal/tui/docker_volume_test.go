@@ -13,13 +13,29 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
+
+func TestAutoStopRunMessagesDistinguishActions(t *testing.T) {
+	row := volume.Consumer{Name: "reader", ID: "id"}
+	for _, tc := range []struct{ kind, want string }{
+		{"candidates", "Discovered auto-stop candidates"},
+		{"paused", "Skipped paused consumers"},
+		{"stopped", "Stop request succeeded"},
+	} {
+		text := autoStopMessage(dockerhelper.AutoStopEvent{Volume: "data", Kind: tc.kind, Consumers: []volume.Consumer{row}})
+		if !strings.Contains(text, tc.want) || !strings.Contains(text, "reader (id)") {
+			t.Fatalf("%s: %s", tc.kind, text)
+		}
+	}
+}
 
 const volumeConfig = `version: 1
 repositories:
@@ -170,6 +186,7 @@ func TestAutoStopConfirmationDiscovery(t *testing.T) {
 		return []volume.Consumer{
 			{Name: "reader", ID: "one", State: "running", Mode: "read-only"},
 			{Name: "stopped", ID: "two", State: "exited"},
+			{Name: "paused", ID: "three", State: "paused", Running: true, Paused: true},
 		}, nil
 	}
 	defer m.volumeDiscovery.close()
@@ -184,8 +201,60 @@ func TestAutoStopConfirmationDiscovery(t *testing.T) {
 	next, _ := m.Update(cmd())
 	m = next.(Model)
 	text := m.confirmation()
-	if !strings.Contains(text, "reader") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") {
+	if !strings.Contains(text, "reader") || !strings.Contains(text, "Paused consumers left untouched: paused") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") {
 		t.Fatalf("unexpected preview: %s", text)
+	}
+}
+
+func TestAutoStopConfirmationWaitsForPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []volume.Consumer
+		err  error
+		want string
+	}{
+		{"match", []volume.Consumer{{ID: "one", Name: "reader", State: "running"}}, nil, "reader"},
+		{"empty", nil, nil, "running candidates: none"},
+		{"failure", nil, errors.New("private error"), "Discovery failed; execution will retry."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			w := m.selected.Workflows["backup"]
+			w.Stages[0].Tasks[0].AutoStop = true
+			m.selected.Workflows["backup"] = w
+			started, release := make(chan struct{}), make(chan struct{})
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				close(started)
+				select {
+				case <-release:
+					return tc.rows, tc.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			defer m.volumeDiscovery.close()
+			m.runs.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+				return workflow.Result{Outcome: borg.Success}, nil
+			}
+			m, _ = press(m, tea.KeyEnter, 0)
+			m, preview := press(m, 's', 0)
+			<-started
+			m, cmd := press(m, 'y', 0)
+			if cmd != nil || m.page != confirmPage || m.runs.active || !strings.Contains(m.confirmation(), "Wait for the preview") {
+				t.Fatal("confirmation started before preview completed")
+			}
+			close(release)
+			next, _ := m.Update(preview())
+			m = next.(Model)
+			if !strings.Contains(m.confirmation(), tc.want) || strings.Contains(m.confirmation(), "private error") {
+				t.Fatalf("preview: %s", m.confirmation())
+			}
+			m, cmd = press(m, 'y', 0)
+			if cmd == nil || m.page != progressPage || !m.runs.active {
+				t.Fatal("confirmation did not start after preview")
+			}
+			<-m.runs.done
+		})
 	}
 }
 

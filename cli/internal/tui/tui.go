@@ -191,6 +191,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.prepared, m.page = nil, m.confirmFrom
 				return m.changed()
 			case msg.Code == 'y':
+				if m.volumeLoading {
+					return m, nil
+				}
 				cmd := m.runs.start(*m.prepared)
 				m.prepared, m.progressFrom, m.page = nil, m.confirmFrom, progressPage
 				m.refresh()

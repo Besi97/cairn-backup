@@ -45,8 +45,9 @@ The volume root is archived as `.`; no other workflow tasks are sent to the help
 The volume is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
 Alternatively set `auto_stop: true` instead of `stop_containers` to discover
-all running consumers of the selected volume at execution time, including
-read-only mounts. The default is not to stop any containers.
+running, unpaused consumers of the selected volume at execution time, including
+read-only mounts. Paused consumers are reported and left paused; the backup
+continues. The default is not to stop any containers.
 Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
 alone and attempts to restart only containers whose stop it confirmed. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
@@ -57,7 +58,8 @@ ambiguous result may require manual recovery below.
 
 **This is not a snapshot:** other containers, host processes, or external
 actors can still start or restart containers, write to the volume, or change
-mounts and container state after discovery or during the backup. Operators must
+mounts and container state after discovery or during the backup, including
+unpausing a skipped consumer. State checks and stops are not atomic. Operators must
 coordinate those actors and arrange application-level quiescence if required.
 
 Run `cairn volume consumers application-data` to list attached containers,
@@ -76,8 +78,11 @@ task or progress event.
 Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
 When Cairn detects a potentially retained helper intent, the TUI completion
 message points to the recovery steps below, including after cancellation.
-The confirmation shows point-in-time auto-stop matches; the run shows its actual
-discovered targets. Neither discovery prevents subsequent external changes.
+The confirmation waits for point-in-time auto-stop matches or a discovery error.
+The run distinguishes discovered candidates, skipped paused consumers and
+successful stop requests. A successful request does not prove another actor
+didn't change the container immediately beforehand. Neither discovery prevents
+subsequent external changes.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
@@ -120,7 +125,9 @@ containers. Never treat a partial name or ID as an identity.
 States `stop_requested` and `restart_requested` mean the result is unknown,
 not that the action succeeded or failed. `stopped` means Cairn recorded its
 successful stop; `restarted` means it recorded a successful restart.
-`initially_stopped` was not stopped by this run. A crash between a Docker
+`initially_stopped` was not stopped by this run. `skipped` means an auto-stop
+candidate was paused or stopped on recheck and no stop was requested by Cairn.
+A crash between a Docker
 action and its durable record can leave even the preceding state stale. Check
 Docker and application state, including the actions of other actors, before
 deciding what to do. Cairn never replays a stale marker automatically.

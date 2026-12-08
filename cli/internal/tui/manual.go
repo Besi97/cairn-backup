@@ -18,7 +18,6 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
-	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
@@ -76,21 +75,14 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 				}
 			}
 		}
-		ctx = dockerhelper.WithTargetsObserver(ctx, func(name string, rows []volume.Consumer) {
-			var names []string
-			for _, row := range rows {
-				names = append(names, config.DisplayText(row.Name)+" ("+config.DisplayText(row.ID)+")")
-			}
-			if len(names) == 0 {
-				names = append(names, "none")
-			}
+		ctx = dockerhelper.WithTargetsObserver(ctx, func(event dockerhelper.AutoStopEvent) {
 			mu.Lock()
 			if targetSummary != "" {
 				targetSummary += "\n"
 			}
-			targetSummary += "Actual auto-stop targets for " + config.DisplayText(name) + ": " + strings.Join(names, ", ")
+			targetSummary += autoStopMessage(event)
 			mu.Unlock()
-			send("RUNNING: execution-time targets selected.")
+			send("RUNNING: auto-stop update.")
 		})
 		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
 			message := progressMessage(event)
@@ -131,6 +123,24 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
+}
+
+func autoStopMessage(event dockerhelper.AutoStopEvent) string {
+	var names []string
+	for _, row := range event.Consumers {
+		names = append(names, config.DisplayText(row.Name)+" ("+config.DisplayText(row.ID)+")")
+	}
+	if len(names) == 0 {
+		names = append(names, "none")
+	}
+	label := "Discovered auto-stop candidates"
+	switch event.Kind {
+	case "paused":
+		label = "Skipped paused consumers"
+	case "stopped":
+		label = "Stop request succeeded"
+	}
+	return label + " for " + config.DisplayText(event.Volume) + ": " + strings.Join(names, ", ")
 }
 
 const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent until the helper is absent and target containers are safely recovered. An incomplete marker may not identify all containers. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
@@ -199,7 +209,11 @@ func (r *manualRunner) close() {
 
 func (m Model) confirmation() string {
 	plan := m.prepared.Plan
-	rows := []string{"y: confirm start · Esc: cancel · ↑↓: scroll",
+	instructions := "y: confirm start · Esc: cancel · ↑↓: scroll"
+	if m.volumeLoading {
+		instructions = "Waiting for volume preview · Esc: cancel · ↑↓: scroll"
+	}
+	rows := []string{instructions,
 		section("Workflow", config.DisplayText(plan.Name)), "Stages run in order; tasks in each stage run concurrently."}
 	for i, stage := range plan.Stages {
 		rows = append(rows, heading(fmt.Sprintf("Stage %d", i+1)))
@@ -230,7 +244,7 @@ func (m Model) confirmation() string {
 					if p, ok := m.volumePreview[task.Docker.Volume]; ok {
 						text = previewTargets(p)
 					}
-					rows = append(rows, "Auto-stop current running matches (point-in-time): "+text+"\nActual targets are discovered again during execution. Confirmed stops are restarted during task cleanup.")
+					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Confirmed stops are restarted during task cleanup.")
 				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
@@ -251,6 +265,11 @@ func (m Model) confirmation() string {
 				m.configuredFields("workflows", plan.Name, "finally", strconv.Itoa(i)))
 		}
 	}
-	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.", "Review all stages. Press y to start; Esc cancels.")
+	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.")
+	if m.volumeLoading {
+		rows = append(rows, "Wait for the preview before confirming; Esc cancels.")
+	} else {
+		rows = append(rows, "Review all stages. Press y to start; Esc cancels.")
+	}
 	return strings.Join(rows, "\n\n")
 }

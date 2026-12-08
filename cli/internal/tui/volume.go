@@ -105,17 +105,24 @@ func previewTargets(p volumePreview) string {
 		return "Discovery failed; execution will retry."
 	}
 	seen := make(map[string]bool)
-	var names []string
+	var names, paused []string
 	for _, row := range p.rows {
-		if (row.Running || row.State == "running") && !seen[row.ID] {
+		if (row.Running || row.Paused || row.State == "running" || row.State == "paused") && !seen[row.ID] {
 			seen[row.ID] = true
-			names = append(names, config.DisplayText(row.Name))
+			if row.Paused || row.State == "paused" {
+				paused = append(paused, config.DisplayText(row.Name))
+			} else {
+				names = append(names, config.DisplayText(row.Name))
+			}
 		}
 	}
 	if len(names) == 0 {
-		return "none"
+		names = append(names, "none")
 	}
-	return strings.Join(names, ", ")
+	if len(paused) == 0 {
+		paused = append(paused, "none")
+	}
+	return "running candidates: " + strings.Join(names, ", ") + "\nPaused consumers left untouched: " + strings.Join(paused, ", ")
 }
 
 func (m *Model) stopVolume() {
