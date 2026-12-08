@@ -74,6 +74,8 @@ func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {
 		{"cancel with removal uncertain", "remove", "INTERRUPTED", lifecycle.Interrupted, true, true},
 		{"cancel with intent cleanup failure", "clear", "INTERRUPTED", lifecycle.Interrupted, true, true},
 		{"cancel with cleanup success", "success", "INTERRUPTED", lifecycle.Interrupted, false, true},
+		{"cancel during volume inspection", "inspect", "INTERRUPTED", lifecycle.Interrupted, false, true},
+		{"cancel during inspection with intent failure", "inspect-clear", "INTERRUPTED", lifecycle.Interrupted, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -90,7 +92,17 @@ func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {
 			script := `#!/bin/sh
 printf '%s\n' "$3" >> "$TEST_DIR/calls"
 case "$3" in
-  volume) exit 0 ;;
+  volume)
+    if [ "$TEST_MODE" = inspect ] || [ "$TEST_MODE" = inspect-clear ]; then
+      if [ "$TEST_MODE" = inspect-clear ]; then
+        for marker in "$TEST_DIR"/state/cairn-helper-intents/*.intent; do
+          rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
+        done
+      fi
+      echo ready > "$TEST_DIR/ready"
+      read line < "$TEST_DIR/release"
+    fi
+    exit 0 ;;
   create) [ "$TEST_MODE" != create ]; exit $? ;;
   start)
     cat >/dev/null
@@ -200,7 +212,7 @@ exit 2
 			if strings.Contains(m.runs.message, helperRecoveryNotice) != tc.intent {
 				t.Fatalf("unexpected recovery guidance: %s", m.runs.message)
 			}
-			if strings.Contains(m.View().Content, "Docker helper or intent may remain") != tc.intent {
+			if strings.Contains(m.View().Content, "Docker helper intent state is uncertain") != tc.intent {
 				t.Fatalf("recovery guidance not rendered: %s", m.View().Content)
 			}
 			if tc.cancel {
@@ -235,6 +247,9 @@ exit 2
 			if tc.mode == "create" {
 				want = "volume\ncreate\n"
 			}
+			if strings.HasPrefix(tc.mode, "inspect") {
+				want = "volume\n"
+			}
 			if string(calls) != want {
 				t.Fatalf("docker calls: %q", calls)
 			}
@@ -259,6 +274,29 @@ exit 2
 				}
 				if !strings.Contains(m.runs.message, helperRecoveryNotice) {
 					t.Fatalf("retained intent guidance missing: %s", m.runs.message)
+				}
+				if err := os.Remove(intents[0]); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("private-missing-target", intents[0]); err != nil {
+					t.Fatal(err)
+				}
+				m.page = workflowsPage
+				m, _ = press(m, 's', 0)
+				m, retry = press(m, 'y', 0)
+				<-m.runs.done
+				for {
+					update := retry()
+					if progress, ok := update.(manualProgressWait); ok {
+						retry = progress.next
+						continue
+					}
+					next, _ := m.Update(update)
+					m = next.(Model)
+					break
+				}
+				if !strings.Contains(m.runs.message, helperRecoveryNotice) || strings.Contains(m.runs.message, "private-missing-target") {
+					t.Fatalf("uninspectable intent guidance: %s", m.runs.message)
 				}
 			}
 			m.runs.close()

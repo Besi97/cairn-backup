@@ -73,6 +73,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		outcome, err := r.run(ctx, manual)
 		message := "FAILED: Borg diagnostics were not retained; check history."
 		var cleanup *workflow.CleanupError
+		var inspect *helperintent.InspectError
 		switch {
 		case errors.Is(err, runlock.ErrBusy):
 			message = "BUSY: workflow already running; not queued."
@@ -89,7 +90,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if errors.Is(err, workflow.ErrDockerExecMayBeRunning) {
 			message += " Docker exec may still be running inside the container."
 		}
-		r.recovery = errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain)
+		r.recovery = errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) || errors.As(err, &inspect)
 		if r.recovery {
 			message += " " + helperRecoveryNotice
 		}
@@ -98,7 +99,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	return waitManual(result, progress)
 }
 
-const helperRecoveryNotice = "Docker helper or intent may remain. Stop the affected agent; ensure no other Cairn process runs this workflow. Inspect ${XDG_STATE_HOME:-$HOME/.local/state}/cairn-helper-intents; verify the helper is absent before removing its intent. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
+const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent without confirming the helper is absent. An incomplete marker may not identify the helper. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
 
 func waitManual(result <-chan manualDone, progress <-chan manualProgress) tea.Cmd {
 	return func() tea.Msg {

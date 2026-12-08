@@ -19,6 +19,15 @@ var ErrUncertain = errors.New("helper intent already exists; manual recovery req
 // ErrRecoveryRequired marks an intent that may need operator recovery.
 var ErrRecoveryRequired = errors.New("helper intent may require manual recovery")
 
+// ErrPersistence marks a possibly incomplete intent written before helper creation.
+var ErrPersistence = errors.New("helper intent persistence failed")
+
+// InspectError reports that workflow intent state could not be inspected.
+type InspectError struct{ Err error }
+
+func (e *InspectError) Error() string { return fmt.Sprintf("inspect helper intent: %v", e.Err) }
+func (e *InspectError) Unwrap() error { return e.Err }
+
 // Store uses a persistent, private directory, never XDG_RUNTIME_DIR, which may
 // disappear while a Docker container survives a reboot or a Cairn crash.
 type Store struct{ dir *os.File }
@@ -140,7 +149,7 @@ func (s *Store) CheckWorkflow(configID, workflow string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("inspect helper intent: %w", err)
+		return &InspectError{Err: err}
 	}
 	syscall.Close(fd)
 	return ErrUncertain
@@ -202,15 +211,22 @@ func (s *Store) Begin(configID, workflow, helper string) (*Intent, error) {
 		return nil, fmt.Errorf("create helper intent: %w", err)
 	}
 	file := os.NewFile(uintptr(fd), name)
+	if err := persist(file, s.dir, helper); err != nil {
+		return nil, err
+	}
+	return &Intent{store: s, name: name}, nil
+}
+
+func persist(file, dir *os.File, helper string) error {
 	_, writeErr := fmt.Fprintln(file, helper)
 	syncErr := file.Sync()
 	closeErr := file.Close()
-	dirErr := s.dir.Sync()
+	dirErr := dir.Sync()
 	if err := errors.Join(writeErr, syncErr, closeErr, dirErr); err != nil {
 		// Preserve even an incomplete marker: uncertainty must fail closed.
-		return nil, errors.Join(ErrRecoveryRequired, fmt.Errorf("persist helper intent (manual recovery required): %w", err))
+		return errors.Join(ErrRecoveryRequired, ErrPersistence, fmt.Errorf("persist helper intent (manual recovery required): %w", err))
 	}
-	return &Intent{store: s, name: name}, nil
+	return nil
 }
 
 // Intent represents a persisted marker, not proof that a helper has stopped.

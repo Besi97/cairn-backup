@@ -15,6 +15,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
@@ -205,6 +206,23 @@ func TestManualRecoveryGuidanceDoesNotUseGenericErrors(t *testing.T) {
 	r.close()
 	if strings.Contains(msg, "private-secret") || strings.Contains(msg, helperRecoveryNotice) {
 		t.Fatalf("unsafe or misleading completion: %q", msg)
+	}
+}
+
+func TestManualPersistenceFailureGuidance(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, errors.Join(helperintent.ErrRecoveryRequired, helperintent.ErrPersistence, errors.New("private-secret"))
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	for _, want := range []string{"FAILED", "An incomplete marker may not identify the helper", "absolute XDG_STATE_HOME", "absolute HOME"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("missing %q: %q", want, msg)
+		}
+	}
+	if strings.Contains(msg, "private-secret") {
+		t.Fatalf("private error exposed: %q", msg)
 	}
 }
 
