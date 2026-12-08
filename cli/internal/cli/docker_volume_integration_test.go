@@ -395,7 +395,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
 			continue
 		}
-		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "args").CombinedOutput()
+		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "pid,args").CombinedOutput()
 		lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
 		if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
 			continue
