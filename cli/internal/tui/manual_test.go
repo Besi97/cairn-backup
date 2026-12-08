@@ -196,6 +196,18 @@ func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
 	}
 }
 
+func TestManualRecoveryGuidanceDoesNotUseGenericErrors(t *testing.T) {
+	r := newManualRunner()
+	r.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+		return workflow.Result{Outcome: borg.Failure}, errors.Join(borg.ErrProcessGroupNotStopped, errors.New("private-secret"))
+	}
+	msg := r.start(workflow.Manual{})().(manualDone).message
+	r.close()
+	if strings.Contains(msg, "private-secret") || strings.Contains(msg, helperRecoveryNotice) {
+		t.Fatalf("unsafe or misleading completion: %q", msg)
+	}
+}
+
 func TestManualConfirmationAndCancellation(t *testing.T) {
 	m := manualModel(t)
 	started := make(chan string, 1)

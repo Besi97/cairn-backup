@@ -13,6 +13,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
@@ -22,13 +23,14 @@ type manualDone struct{ message string }
 type manualProgress struct{ message string }
 
 type manualRunner struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
-	done    chan struct{}
-	active  bool
-	message string
-	name    string
-	run     func(context.Context, workflow.Manual) (workflow.Result, error)
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     chan struct{}
+	active   bool
+	message  string
+	recovery bool
+	name     string
+	run      func(context.Context, workflow.Manual) (workflow.Result, error)
 }
 
 func newManualRunner() *manualRunner {
@@ -42,6 +44,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	stop := func() { cancel(cancellation.Signal(syscall.SIGINT)) }
 	r.cancel, r.done, r.active = stop, make(chan struct{}), true
 	r.name = config.DisplayText(manual.Plan.Name)
+	r.recovery = false
 	r.message = "RUNNING: q / Ctrl+C cancels and waits."
 	done := r.done
 	result := make(chan manualDone, 1)
@@ -86,10 +89,16 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if errors.Is(err, workflow.ErrDockerExecMayBeRunning) {
 			message += " Docker exec may still be running inside the container."
 		}
+		r.recovery = errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain)
+		if r.recovery {
+			message += " " + helperRecoveryNotice
+		}
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
 }
+
+const helperRecoveryNotice = "Docker helper or intent may remain. Stop the affected agent; ensure no other Cairn process runs this workflow. Inspect ${XDG_STATE_HOME:-$HOME/.local/state}/cairn-helper-intents; verify the helper is absent before removing its intent. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
 
 func waitManual(result <-chan manualDone, progress <-chan manualProgress) tea.Cmd {
 	return func() tea.Msg {

@@ -3,6 +3,8 @@ package tui
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"time"
@@ -86,10 +88,18 @@ func Run(ctx context.Context, input io.Reader, output io.Writer, selected *confi
 	model.runs.ctx = ctx
 	defer model.browser.close()
 	defer model.history.close()
-	defer model.runs.close()
 	_, err := tea.NewProgram(model, tea.WithContext(ctx),
 		tea.WithInput(input), tea.WithOutput(output), tea.WithoutSignalHandler()).Run()
-	return err
+	return errors.Join(err, finishManualRunner(output, model.runs))
+}
+
+func finishManualRunner(output io.Writer, runs *manualRunner) error {
+	runs.close()
+	if runs.recovery {
+		_, outputErr := fmt.Fprintln(output, helperRecoveryNotice)
+		return outputErr
+	}
+	return nil
 }
 
 func (m Model) Init() tea.Cmd { return nil }

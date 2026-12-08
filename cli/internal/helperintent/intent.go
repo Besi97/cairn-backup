@@ -16,6 +16,9 @@ import (
 // verify and remove it before removing the intent; it is never auto-recovered.
 var ErrUncertain = errors.New("helper intent already exists; manual recovery required")
 
+// ErrRecoveryRequired marks an intent that may need operator recovery.
+var ErrRecoveryRequired = errors.New("helper intent may require manual recovery")
+
 // Store uses a persistent, private directory, never XDG_RUNTIME_DIR, which may
 // disappear while a Docker container survives a reboot or a Cairn crash.
 type Store struct{ dir *os.File }
@@ -205,7 +208,7 @@ func (s *Store) Begin(configID, workflow, helper string) (*Intent, error) {
 	dirErr := s.dir.Sync()
 	if err := errors.Join(writeErr, syncErr, closeErr, dirErr); err != nil {
 		// Preserve even an incomplete marker: uncertainty must fail closed.
-		return nil, fmt.Errorf("persist helper intent (manual recovery required): %w", err)
+		return nil, errors.Join(ErrRecoveryRequired, fmt.Errorf("persist helper intent (manual recovery required): %w", err))
 	}
 	return &Intent{store: s, name: name}, nil
 }
@@ -220,10 +223,10 @@ type Intent struct {
 // remains held. A failed clear must be treated as requiring manual recovery.
 func (i *Intent) Clear() error {
 	if err := syscall.Unlinkat(int(i.store.dir.Fd()), i.name); err != nil {
-		return fmt.Errorf("remove helper intent: %w", err)
+		return errors.Join(ErrRecoveryRequired, fmt.Errorf("remove helper intent: %w", err))
 	}
 	if err := i.store.dir.Sync(); err != nil {
-		return fmt.Errorf("sync helper intent removal: %w", err)
+		return errors.Join(ErrRecoveryRequired, fmt.Errorf("sync helper intent removal: %w", err))
 	}
 	return nil
 }

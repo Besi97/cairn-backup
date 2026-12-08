@@ -51,6 +51,8 @@ the volume, repository, prepared image and archive. Progress identifies the
 volume task; helper cleanup is part of that task, not a separate `finally`
 task or progress event.
 Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
+When Cairn detects a potentially retained helper intent, the TUI completion
+message points to the recovery steps below, including after cancellation.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot

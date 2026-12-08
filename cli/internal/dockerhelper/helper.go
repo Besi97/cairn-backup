@@ -266,7 +266,7 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	create.Stdout, create.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
 		// Docker may have created the container even if the client lost contact.
-		err = errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped)
+		err = errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
 		if borg.IsCancellation(err) {
 			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, err
 		}
@@ -293,7 +293,7 @@ func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, er
 	remove := exec.Command("docker", "--host", host, "rm", "--force", name)
 	remove.Stdout, remove.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
-		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped)
+		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
 		if interrupted {
 			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: cleanupErr})
 		}

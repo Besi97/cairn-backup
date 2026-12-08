@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,12 +64,16 @@ func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, message string
 		outcome             lifecycle.Outcome
-		intent              bool
+		intent, cancel      bool
 	}{
-		{"success", "success", "SUCCESS", lifecycle.Success, false},
-		{"removal uncertain", "remove", "FAILED", lifecycle.Failure, true},
-		{"intent cleanup fails", "clear", "FAILED", lifecycle.Failure, true},
-		{"creation uncertain", "create", "FAILED", lifecycle.Failure, true},
+		{"success", "success", "SUCCESS", lifecycle.Success, false, false},
+		{"normal failure", "failure", "FAILED", lifecycle.Failure, false, false},
+		{"removal uncertain", "remove", "FAILED", lifecycle.Failure, true, false},
+		{"intent cleanup fails", "clear", "FAILED", lifecycle.Failure, true, false},
+		{"creation uncertain", "create", "FAILED", lifecycle.Failure, true, false},
+		{"cancel with removal uncertain", "remove", "INTERRUPTED", lifecycle.Interrupted, true, true},
+		{"cancel with intent cleanup failure", "clear", "INTERRUPTED", lifecycle.Interrupted, true, true},
+		{"cancel with cleanup success", "success", "INTERRUPTED", lifecycle.Interrupted, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -89,10 +94,12 @@ case "$3" in
   create) [ "$TEST_MODE" != create ]; exit $? ;;
   start)
     cat >/dev/null
+    echo never-display-this >&2
     echo ready > "$TEST_DIR/ready"
     read line < "$TEST_DIR/release"
+    if [ "$TEST_MODE" = failure ]; then exit 2; fi
     exit 0 ;;
-  inspect) echo "exited 0"; exit 0 ;;
+  inspect) if [ "$TEST_MODE" = failure ]; then echo "exited 2"; else echo "exited 0"; fi; exit 0 ;;
   rm)
     if [ "$TEST_MODE" = remove ]; then exit 1; fi
     if [ "$TEST_MODE" = clear ]; then
@@ -154,8 +161,12 @@ exit 2
 				if !strings.Contains(m.View().Content, "Docker volume backup started") {
 					t.Fatalf("missing progress: %s", m.View().Content)
 				}
-				if _, err := release.WriteString("continue\n"); err != nil {
-					t.Fatal(err)
+				if tc.cancel {
+					m.runs.cancel()
+				} else {
+					if _, err := release.WriteString("continue\n"); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			<-m.runs.done
@@ -183,6 +194,24 @@ exit 2
 			if !strings.Contains(m.runs.message, tc.message) || (tc.outcome != lifecycle.Success && strings.Contains(m.runs.message, "SUCCESS")) {
 				t.Fatalf("completion: %s", m.runs.message)
 			}
+			if strings.Contains(m.runs.message, "never-display-this") || strings.Contains(m.runs.message, dir) {
+				t.Fatalf("private diagnostic exposed: %s", m.runs.message)
+			}
+			if strings.Contains(m.runs.message, helperRecoveryNotice) != tc.intent {
+				t.Fatalf("unexpected recovery guidance: %s", m.runs.message)
+			}
+			if strings.Contains(m.View().Content, "Docker helper or intent may remain") != tc.intent {
+				t.Fatalf("recovery guidance not rendered: %s", m.View().Content)
+			}
+			if tc.cancel {
+				var output bytes.Buffer
+				if err := finishManualRunner(&output, m.runs); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(output.String(), helperRecoveryNotice) != tc.intent {
+					t.Fatalf("exit guidance: %q", output.String())
+				}
+			}
 			m = finishHistory(t, m, historyCmd)
 			if len(m.history.runs) != 1 {
 				t.Fatalf("history: %+v", m.history.runs)
@@ -191,7 +220,7 @@ exit 2
 			if summary.Outcome != tc.outcome || summary.Incomplete || summary.Partial || summary.Cleanup.Success != 0 || summary.Cleanup.Failure != 0 {
 				t.Fatalf("history: %+v", summary)
 			}
-			if tc.outcome == lifecycle.Success && summary.Tasks.Success != 1 || tc.outcome == lifecycle.Failure && summary.Tasks.Failure != 1 {
+			if tc.outcome == lifecycle.Success && summary.Tasks.Success != 1 || tc.outcome == lifecycle.Failure && summary.Tasks.Failure != 1 || tc.outcome == lifecycle.Interrupted && summary.Tasks.Interrupted != 1 {
 				t.Fatalf("task history: %+v", summary.Tasks)
 			}
 			m.page = historyPage
@@ -212,6 +241,25 @@ exit 2
 			intents, err := filepath.Glob(filepath.Join(dir, "state", "cairn-helper-intents", "*.intent"))
 			if err != nil || (len(intents) > 0) != tc.intent {
 				t.Fatalf("intents %v: %v", intents, err)
+			}
+			if tc.mode == "remove" && !tc.cancel {
+				m.page = workflowsPage
+				m, _ = press(m, 's', 0)
+				m, retry := press(m, 'y', 0)
+				<-m.runs.done
+				for {
+					update := retry()
+					if progress, ok := update.(manualProgressWait); ok {
+						retry = progress.next
+						continue
+					}
+					next, _ := m.Update(update)
+					m = next.(Model)
+					break
+				}
+				if !strings.Contains(m.runs.message, helperRecoveryNotice) {
+					t.Fatalf("retained intent guidance missing: %s", m.runs.message)
+				}
 			}
 			m.runs.close()
 			m.history.close()
