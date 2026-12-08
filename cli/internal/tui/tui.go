@@ -72,6 +72,7 @@ type Model struct {
 	volumeJob       int
 	volumeJobKind   volumeJobKind
 	volumeName      string
+	volumePending   string
 	volumeLoading   bool
 	volumeRows      []volume.Consumer
 	volumeErr       error
@@ -141,7 +142,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.kind == volumeConfirmation {
 			m.volumePreview = msg.preview
 		} else {
-			m.volumeRows, m.volumeErr = msg.rows, msg.err
+			m.volumeName, m.volumeRows, m.volumeErr = m.volumePending, msg.rows, msg.err
 		}
 		m.refresh()
 		return m, nil
@@ -221,10 +222,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
 			m.volumeJob++
 			m.volumeJobKind = volumeInspector
-			m.volumeName, m.volumeLoading = m.selectedTask().Volume, true
-			m.volumeRows, m.volumeErr = nil, nil
+			m.volumePending, m.volumeLoading = m.selectedTask().Volume, true
 			m.refresh()
-			return m, m.volumeDiscovery.start(m.volumeJob, m.volumeName)
+			return m, m.volumeDiscovery.start(m.volumeJob, m.volumePending)
 		case key.Matches(msg, m.keys.Interrupt):
 			m.browser.stop()
 			m.history.stop()

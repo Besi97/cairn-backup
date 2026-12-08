@@ -138,19 +138,16 @@ func (m *Model) stopVolume() {
 	if m.volumeLoading {
 		m.volumeJob++
 		m.volumeLoading = false
-		if m.volumeJobKind == volumeInspector {
-			m.volumeName = ""
-		}
 	}
 }
 
 func (m Model) volumeDetails(name string) string {
 	prompt := "Press v to discover containers. Results are momentary and informational."
+	if m.volumeLoading && m.volumeJobKind == volumeInspector && m.volumePending == name {
+		return "Discovering containers..."
+	}
 	if m.volumeName != name {
 		return prompt
-	}
-	if m.volumeLoading && m.volumeJobKind == volumeInspector {
-		return "Discovering containers..."
 	}
 	if m.volumeErr != nil {
 		return "Discovery failed. Check Docker access and the volume name; press v to retry."

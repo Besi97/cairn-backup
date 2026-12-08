@@ -406,6 +406,100 @@ func TestAutoStopPreviewPreservesInspectorDiscovery(t *testing.T) {
 	}
 }
 
+func TestPreviewInterruptsInspectorWithoutInventingEmptyResult(t *testing.T) {
+	for _, tc := range []struct {
+		name, prior, want string
+		cancelPreview     bool
+	}{
+		{"first discovery", "", "Press v to discover", false},
+		{"first discovery and cancel preview", "", "Press v to discover", true},
+		{"prior matches", "matches", "previous-reader", false},
+		{"prior empty", "empty", "No containers found", false},
+		{"prior failure", "failure", "Discovery failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			w := m.selected.Workflows["backup"]
+			w.Stages[0].Tasks[0].AutoStop = true
+			m.selected.Workflows["backup"] = w
+			inspectorStarted, inspectorCanceled := make(chan struct{}), make(chan struct{})
+			releaseInspector, previewStarted, releasePreview := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			calls := 0
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				calls++
+				if tc.prior != "" && calls == 1 {
+					switch tc.prior {
+					case "matches":
+						return []volume.Consumer{{Name: "previous-reader", ID: "old", State: "running"}}, nil
+					case "failure":
+						return nil, errors.New("previous failure")
+					default:
+						return nil, nil
+					}
+				}
+				inspectorCall := 1
+				if tc.prior != "" {
+					inspectorCall++
+				}
+				if calls == inspectorCall {
+					close(inspectorStarted)
+					<-ctx.Done()
+					close(inspectorCanceled)
+					<-releaseInspector
+					// A late success must not replace the retained state.
+					return []volume.Consumer{{Name: "stale-reader", ID: "stale", State: "running"}}, nil
+				}
+				close(previewStarted)
+				select {
+				case <-releasePreview:
+					return []volume.Consumer{{Name: "preview-reader", ID: "preview", State: "running"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			defer m.volumeDiscovery.close()
+			m, _ = press(m, tea.KeyEnter, 0)
+			if tc.prior != "" {
+				var cmd tea.Cmd
+				m, cmd = press(m, 'v', 0)
+				next, _ := m.Update(cmd())
+				m = next.(Model)
+			}
+			m, inspector := press(m, 'v', 0)
+			<-inspectorStarted
+			if got := m.volumeDetails("app-data"); got != "Discovering containers..." {
+				t.Fatalf("pending discovery: %s", got)
+			}
+			m, preview := press(m, 's', 0)
+			<-inspectorCanceled
+			close(releaseInspector)
+			next, _ := m.Update(inspector())
+			m = next.(Model)
+			if !m.volumeLoading || m.volumeJobKind != volumeConfirmation {
+				t.Fatal("stale inspector result displaced the preview")
+			}
+			<-previewStarted
+			if tc.cancelPreview {
+				m, _ = press(m, tea.KeyEscape, 0)
+				next, _ = m.Update(preview())
+				m = next.(Model)
+			} else {
+				close(releasePreview)
+				next, _ = m.Update(preview())
+				m = next.(Model)
+				m, _ = press(m, tea.KeyEscape, 0)
+			}
+			detail := m.volumeDetails("app-data")
+			if !strings.Contains(detail, tc.want) || strings.Contains(detail, "stale-reader") || strings.Contains(detail, "preview-reader") {
+				t.Fatalf("inspector after interrupted discovery: %s", detail)
+			}
+			if tc.prior == "" && strings.Contains(detail, "No containers found") {
+				t.Fatalf("unknown discovery reported empty: %s", detail)
+			}
+		})
+	}
+}
+
 func TestVolumeDiscoveryCancelsOnNavigationAndQuit(t *testing.T) {
 	for _, tc := range []struct {
 		name string
