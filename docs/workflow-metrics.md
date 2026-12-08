@@ -25,6 +25,7 @@ All workflow metrics have a `workflow` label. Terminal events also have an
 | `cairn_history_available` | Whether retained history could be read. |
 | `cairn_workflow_events_total` | Terminal events observed locally since agent start, by outcome. |
 | `cairn_workflow_busy_total` | Locally observed busy rejections since agent start. |
+| `cairn_workflow_task_cleanup_failures_total` | Locally observed task cleanup failures since agent start, separate from configured workflow cleanup. |
 | `cairn_workflow_in_flight` | Locally observed active runs; a lower bound if unknown. |
 | `cairn_workflow_in_flight_known` | Whether the local in-flight count is known. |
 | `cairn_workflow_last_finished_timestamp_seconds` | Latest known terminal time, Unix seconds. |
@@ -91,7 +92,8 @@ Unknown success can mean a new workflow, evicted history, or failed history
 delivery; it does not prove the workflow never succeeded. The failure rule
 reports the latest known outcome and clears on a later outcome; transient
 failures between scrapes may be missed. Counters such as
-`cairn_workflow_events_total` and `cairn_workflow_busy_total` cover only events
+`cairn_workflow_events_total`, `cairn_workflow_busy_total`, and
+`cairn_workflow_task_cleanup_failures_total` cover only events
 observed by the running agent and reset on restart. A scrape failure alert
 requires a configured target; monitor service discovery separately if targets
 can disappear. Manual workflows need their own appropriate alert policy.

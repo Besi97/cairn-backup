@@ -14,6 +14,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/buildinfo"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
 	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
 )
 
@@ -45,14 +46,96 @@ exit 0
 	if err != nil {
 		t.Fatal(err)
 	}
+	cleanupTask := func(name string) Task {
+		return Task{Type: "command", Command: &Command{Program: "touch", Args: []string{filepath.Join(dir, name)}, Timeout: time.Second}}
+	}
 	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
 		Image: "cairn:test", Volume: "data", StopContainers: []string{"app"},
 		Request: dockerhelper.Request{Args: []string{"create"}, Dir: "/cairn-volume"},
-	}}}}}
-	result, err := (Executor{}).RunLocked(context.Background(), identity, plan)
+	}}}, {cleanupTask("later")}}, OnFailure: []Task{cleanupTask("on-failure")}, Finally: []Task{cleanupTask("finally")}}
+	var events []lifecycle.Event
+	ctx := lifecycle.WithObserver(context.Background(), func(event lifecycle.Event) error {
+		events = append(events, event)
+		return nil
+	})
+	result, err := (Executor{}).RunLocked(ctx, identity, plan)
 	var cleanup *CleanupError
-	if result.Outcome != borg.Success || !errors.As(err, &cleanup) || result.Stages[0][0].Err != nil || result.Stages[0][0].CleanupErr == nil {
+	if result.Outcome != borg.Failure || !errors.As(err, &cleanup) || result.Stages[0][0].Result.Outcome != borg.Success || result.Stages[0][0].Err != nil || result.Stages[0][0].CleanupErr == nil {
 		t.Fatalf("result %+v, error %v", result, err)
+	}
+	for _, name := range []string{"on-failure", "finally"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s did not run: %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "later")); !os.IsNotExist(err) {
+		t.Fatalf("later stage ran: %v", err)
+	}
+	seen := map[lifecycle.Kind]lifecycle.Outcome{}
+	for _, e := range events {
+		if e.Kind == lifecycle.TaskFinished && e.Stage != 1 {
+			continue
+		}
+		seen[e.Kind] = e.Outcome
+	}
+	for kind, want := range map[lifecycle.Kind]lifecycle.Outcome{
+		lifecycle.TaskFinished: lifecycle.Success, lifecycle.TaskCleanupFailed: lifecycle.Failure,
+		lifecycle.StageFinished: lifecycle.Failure, lifecycle.RunFinished: lifecycle.Failure,
+		lifecycle.StageSkipped: lifecycle.Skipped,
+	} {
+		if seen[kind] != want {
+			t.Fatalf("event %s: got %q want %q: %+v", kind, seen[kind], want, events)
+		}
+	}
+}
+
+func TestInterruptedBackupWithRestartFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	id := strings.Repeat("a", 64)
+	script := fmt.Sprintf(`#!/bin/sh
+case "$3" in
+ inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+ start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null; echo ready >&2; exec sleep 30 ;;
+esac
+exit 0
+`, id, id)
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "cairn.yaml")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := runlock.Config(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func(name string) Task {
+		return Task{Type: "command", Command: &Command{Program: "touch", Args: []string{filepath.Join(dir, name)}, Timeout: time.Second}}
+	}
+	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
+		Image: "cairn:test", Volume: "data", StopContainers: []string{"app"},
+		Request: dockerhelper.Request{Args: []string{"create"}, Dir: "/cairn-volume"},
+	}}}}, OnFailure: []Task{cleanup("on-failure")}, Finally: []Task{cleanup("finally")}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result, err := (Executor{Stderr: cancelOnCommandOutput{cancel, "ready"}}).RunLocked(ctx, identity, plan)
+	var cleanupError *CleanupError
+	if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) || !errors.As(err, &cleanupError) ||
+		result.Stages[0][0].Result.Outcome != borg.Interrupted {
+		t.Fatalf("result %+v, error %v", result, err)
+	}
+	for _, name := range []string{"on-failure", "finally"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s did not run: %v", name, err)
+		}
 	}
 }
 
@@ -178,7 +261,8 @@ workflows:
 	for _, tc := range []struct {
 		value string
 		valid bool
-	}{{"[]", true}, {"[app, worker]", true}, {"[app, app]", false}, {"['-bad']", false}, {"['']", false}, {"not-a-list", false}} {
+	}{{"[]", true}, {"[app, worker]", true}, {"[app, app]", false}, {"['-bad']", false}, {"['']", false}, {"not-a-list", false},
+		{"[a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q]", false}} {
 		if err := os.WriteFile(path, []byte(fmt.Sprintf(template, tc.value)), 0600); err != nil {
 			t.Fatal(err)
 		}

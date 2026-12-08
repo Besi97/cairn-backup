@@ -236,6 +236,47 @@ func TestPersistenceFailureClassification(t *testing.T) {
 	}
 }
 
+func TestFailedRecordUpdateRetainsPreviousMarker(t *testing.T) {
+	state := t.TempDir()
+	store, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	intent, err := store.Begin(id, "job", "cairn-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := Record{Version: 1, Helper: "cairn-test", HelperState: "not_created",
+		Targets: []Target{{ID: strings.Repeat("b", 64), State: "stop_requested"}}}
+	if err := intent.WriteRecord(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	record.Targets[0].State = "stopped"
+	if err := intent.WriteRecord(record); !errors.Is(err, ErrPersistence) || !errors.Is(err, ErrRecoveryRequired) {
+		t.Fatalf("update error: %v", err)
+	}
+	reopened, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if !errors.Is(reopened.CheckWorkflow(id, "job"), ErrUncertain) {
+		t.Fatal("failed update lost guard")
+	}
+	files, err := filepath.Glob(filepath.Join(state, "cairn-helper-intents", "*.intent"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("markers %v: %v", files, err)
+	}
+	data, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(data), `"state":"stop_requested"`) {
+		t.Fatalf("previous state lost: %s %v", data, err)
+	}
+}
+
 func TestRelativeStateUsesAbsoluteHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

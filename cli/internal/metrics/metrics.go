@@ -21,6 +21,7 @@ type Workflow struct {
 	Name string
 	// Counters are events observed by this collector since its creation.
 	Success, Warning, Failure, Interrupted, Skipped, Busy uint64
+	TaskCleanupFailures                                   uint64
 	InFlight                                              int
 	// False means the active-run limit was exceeded, so InFlight is a lower bound.
 	InFlightKnown bool
@@ -77,6 +78,8 @@ func (c *Collector) Observe(e lifecycle.Event) error {
 		return nil
 	}
 	switch e.Kind {
+	case lifecycle.TaskCleanupFailed:
+		w.TaskCleanupFailures++
 	case lifecycle.RunStarted:
 		if e.RunID == "" {
 			w.InFlightKnown = false

@@ -43,12 +43,13 @@ protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 same stage may contain at most one Docker volume task; use separate stages.
 The volume root is archived as `.`; no other workflow tasks are sent to the helper.
 The volume is mounted read-only, without a staging copy. Optionally,
-`stop_containers` names an explicit list of containers to stop before backup.
+`stop_containers` names an explicit list of up to 16 containers to stop before backup.
 Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
 alone and attempts to restart only containers whose stop it confirmed. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
 failed stop skips the backup and attempts to restart earlier confirmed stops.
-Cleanup errors are reported separately from the backup outcome. A failure or
+Each restart attempt has its own 10-second deadline. Cleanup errors are
+reported separately from the backup task outcome and fail the workflow. A failure or
 ambiguous result may require manual recovery below.
 
 **This is not a snapshot:** other containers, host processes, or external

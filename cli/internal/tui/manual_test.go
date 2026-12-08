@@ -216,7 +216,7 @@ func TestManualPersistenceFailureGuidance(t *testing.T) {
 	}
 	msg := r.start(workflow.Manual{})().(manualDone).message
 	r.close()
-	for _, want := range []string{"FAILED", "An incomplete marker may not identify the helper", "absolute XDG_STATE_HOME", "absolute HOME"} {
+	for _, want := range []string{"FAILED", "An incomplete marker may not identify all containers", "absolute XDG_STATE_HOME", "absolute HOME"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing %q: %q", want, msg)
 		}

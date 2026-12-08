@@ -249,6 +249,10 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 					event.Outcome = lifecycle.Failure
 				}
 				events.Emit(event)
+				if results[j].CleanupErr != nil {
+					event.Kind, event.Outcome, event.Recovery = lifecycle.TaskCleanupFailed, lifecycle.Failure, nil
+					events.Emit(event)
+				}
 			}()
 		}
 		group.Wait()
@@ -281,6 +285,9 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 			result.Outcome = borg.Interrupted
 			events.Emit(lifecycle.Event{Kind: lifecycle.StageFinished, Stage: i + 1, Outcome: lifecycle.Interrupted})
 			return result, errors.Join(append([]error{err}, failures...)...)
+		}
+		if taskCleanup != nil {
+			result.Outcome = borg.Failure
 		}
 		events.Emit(lifecycle.Event{Kind: lifecycle.StageFinished, Stage: i + 1, Outcome: lifecycle.FromBorg(result.Outcome)})
 		if taskCleanup != nil {

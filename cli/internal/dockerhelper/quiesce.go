@@ -28,16 +28,33 @@ func (e *helperCleanupFailure) Error() string { return e.cleanup.Error() }
 // cleanup independently.
 func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
 	result, err, cleanup := RunWithCleanup(ctx, spec, diagnostics)
+	if result.Outcome == borg.Interrupted && cleanup != nil {
+		cleanup = &borg.SecondaryError{Err: cleanup}
+	}
 	return result, errors.Join(err, cleanup)
 }
 
 // RunWithCleanup preserves the backup outcome independently of restart errors.
 func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (result borg.Result, runErr, cleanupErr error) {
+	return runWithCleanup(ctx, spec, diagnostics, 10*time.Second)
+}
+
+const maxStopTargets = 16
+
+func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
 	if len(spec.StopContainers) == 0 {
 		result, runErr = runHelper(ctx, spec, diagnostics)
+		var helperCleanup *helperCleanupFailure
+		if errors.As(runErr, &helperCleanup) {
+			runErr, cleanupErr = helperCleanup.primary, helperCleanup.cleanup
+		}
 		return
 	}
 	result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
+	if len(spec.StopContainers) > maxStopTargets {
+		runErr = errors.New("too many stop targets")
+		return
+	}
 	if spec.IntentStore == nil {
 		runErr = errors.New("container stops require a locked workflow")
 		return
@@ -108,8 +125,6 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 				errors.New("container restart skipped because Docker work may still be running"))
 			return
 		}
-		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		defer cancel()
 		for i := range record.Targets {
 			target := &record.Targets[i]
 			if target.State != "stopped" {
@@ -120,9 +135,20 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 				cleanupErr = errors.Join(cleanupErr, err)
 				break
 			}
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout)
 			cmd := exec.Command("docker", "--host", host, "start", target.ID)
 			cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
-			if err := borg.RunOwnedProcess(cleanupCtx, cmd); err != nil {
+			err := borg.RunOwnedProcess(cleanupCtx, cmd)
+			cancel()
+			if err != nil {
+				if cmd.Process == nil {
+					// The request was never issued; preserve the confirmed stop.
+					target.State = "stopped"
+					if persistErr := intent.WriteRecord(record); persistErr != nil {
+						cleanupErr = errors.Join(cleanupErr, err, persistErr)
+						break
+					}
+				}
 				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restart container %s: %w", target.ID, err), helperintent.ErrRecoveryRequired)
 				if errors.Is(err, borg.ErrProcessGroupNotStopped) {
 					break

@@ -315,14 +315,8 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	remove.Stdout, remove.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
 		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
-		if spec.record != nil {
-			result, primary := helperOutcome(code, statusErr, runErr, interrupted)
-			return result, &helperCleanupFailure{primary: primary, cleanup: cleanupErr}
-		}
-		if interrupted {
-			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: cleanupErr})
-		}
-		return failure, errors.Join(runErr, cleanupErr)
+		result, primary := helperOutcome(code, statusErr, runErr, interrupted)
+		return result, &helperCleanupFailure{primary: primary, cleanup: cleanupErr}
 	}
 	if spec.record != nil {
 		spec.record.HelperState = "removed"
@@ -332,10 +326,8 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		}
 	}
 	if err := clear(); err != nil {
-		if interrupted {
-			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(runErr, &borg.SecondaryError{Err: err})
-		}
-		return failure, errors.Join(runErr, err)
+		result, primary := helperOutcome(code, statusErr, runErr, interrupted)
+		return result, &helperCleanupFailure{primary: primary, cleanup: err}
 	}
 	return helperOutcome(code, statusErr, runErr, interrupted)
 }

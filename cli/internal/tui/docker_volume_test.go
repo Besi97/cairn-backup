@@ -266,11 +266,15 @@ exit 2
 				}
 			}
 			<-m.runs.done
+			taskOutcome := tc.outcome
+			if !tc.cancel && (tc.mode == "remove" || tc.mode == "clear") {
+				taskOutcome = lifecycle.Success
+			}
 			foundFinished := false
 			for _, event := range events {
 				if event.Kind == lifecycle.TaskFinished {
-					foundFinished = event.Operation == "docker_volume_backup" && event.Outcome == tc.outcome &&
-						strings.Contains(progressMessage(event), "Docker volume backup "+string(tc.outcome))
+					foundFinished = event.Operation == "docker_volume_backup" && event.Outcome == taskOutcome &&
+						strings.Contains(progressMessage(event), "Docker volume backup "+string(taskOutcome))
 				}
 			}
 			if !foundFinished {
@@ -296,7 +300,7 @@ exit 2
 			if strings.Contains(m.runs.message, helperRecoveryNotice) != tc.intent {
 				t.Fatalf("unexpected recovery guidance: %s", m.runs.message)
 			}
-			if strings.Contains(m.View().Content, "Docker helper intent state is uncertain") != tc.intent {
+			if strings.Contains(m.View().Content, "cairn-helper-intents") != tc.intent {
 				t.Fatalf("recovery guidance not rendered: %s", m.View().Content)
 			}
 			if tc.cancel {
@@ -316,8 +320,13 @@ exit 2
 			if summary.Outcome != tc.outcome || summary.Incomplete || summary.Partial || summary.Cleanup.Success != 0 || summary.Cleanup.Failure != 0 {
 				t.Fatalf("history: %+v", summary)
 			}
-			if tc.outcome == lifecycle.Success && summary.Tasks.Success != 1 || tc.outcome == lifecycle.Failure && summary.Tasks.Failure != 1 || tc.outcome == lifecycle.Interrupted && summary.Tasks.Interrupted != 1 {
+			if taskOutcome == lifecycle.Success && summary.Tasks.Success != 1 || taskOutcome == lifecycle.Failure && summary.Tasks.Failure != 1 || taskOutcome == lifecycle.Interrupted && summary.Tasks.Interrupted != 1 {
 				t.Fatalf("task history: %+v", summary.Tasks)
+			}
+			if tc.mode == "remove" || tc.mode == "clear" {
+				if summary.TaskCleanupFailures != 1 {
+					t.Fatalf("task cleanup history: %+v", summary)
+				}
 			}
 			m.page = historyPage
 			m.refresh()

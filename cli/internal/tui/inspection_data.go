@@ -216,6 +216,7 @@ func (m Model) runDetail() string {
 			"\n\n"+mutedStyle.Render("Partial counts may be incomplete.")),
 		section("Cleanup task counts", fmt.Sprintf("Success: %d · failure: %d · interrupted: %d · skipped: %d",
 			s.Cleanup.Success, s.Cleanup.Failure, s.Cleanup.Interrupted, s.Cleanup.Skipped)),
+		section("Task cleanup", fmt.Sprintf("Failures: %d", s.TaskCleanupFailures)),
 		section("Momentary evidence", field("Owner", unknown(string(run.Owner)))+"\n"+field("Lock", unknown(string(run.Lock)))+
 			"\n\n"+mutedStyle.Render("Owner present is not Borg liveness;\ngone does not mean Borg exited.\nLock held may belong to another run;\nunknown does not mean free.\nIncomplete means no terminal event, not active.")),
 		section("Identity", field("Run", config.DisplayText(s.RunID))+"\n"+field("Last sequence", fmt.Sprint(s.Sequence))+"\n"+
