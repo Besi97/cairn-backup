@@ -7,7 +7,7 @@ feature, verify that the daemon is trusted and resolves every repository,
 credential, and client-state path to the same host files, then explicitly set
 `CAIRN_DOCKER_TRUST_SHARED_PATHS=1` for Cairn. Do not set it for a forwarded
 socket or an unverified Docker Desktop/remote daemon. The Docker
-CLI and the specified Cairn image must be available there. The helper runs with
+CLI and the selected Cairn image must be available there. The helper runs with
 the host Cairn process's numeric UID and primary GID; that user must be able to
 read the volume and access the repository and credentials. Supplementary groups
 are not passed to the container; grant access through the primary GID or UID.
@@ -28,12 +28,15 @@ workflows:
           - type: docker_volume_backup
             repository: backup
             volume: application-data
-            image: ghcr.io/besi97/cairn-backup:YOUR_VERSION
             archive_prefix: application
             exclude: ["*.tmp"]
 ```
 
-Use an existing named volume and a Cairn image built with the same helper
+Use an existing named volume. By default the helper uses the official
+`ghcr.io/besi97/cairn-backup:v<VERSION>` image matching the running Cairn
+release, never `latest`. Development or unversioned builds must set `image`
+explicitly. Set `image` to override the default with a trusted compatible
+Cairn image, including a digest-pinned image; it must support the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. The
 same stage may contain at most one Docker volume task; use separate stages.

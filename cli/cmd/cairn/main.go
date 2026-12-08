@@ -6,6 +6,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Besi97/cairn-backup/cli/internal/buildinfo"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/cli"
 	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
@@ -19,6 +20,7 @@ func main() {
 }
 
 func run() int {
+	buildinfo.Version = version
 	ctx, stop := signalContext()
 	defer stop()
 	if len(os.Args) == 2 && os.Args[1] == "__docker-volume-helper" {

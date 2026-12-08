@@ -225,12 +225,12 @@
     "dockerVolumeBackupTask": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "repository", "volume", "image"],
+      "required": ["type", "repository", "volume"],
       "properties": {
         "type": { "const": "docker_volume_backup" },
         "repository": { "$ref": "#/$defs/nonemptyString" },
         "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
-        "image": { "$ref": "#/$defs/nonemptyString" },
+        "image": { "$ref": "#/$defs/nonemptyString", "description": "Trusted compatible Cairn helper image. Defaults to the official image tagged with the running release version; set explicitly for development builds or a custom image or digest." },
         "archive_prefix": { "$ref": "#/$defs/nonemptyString" },
         "archive_name": { "$ref": "#/$defs/nonemptyString" },
         "exclude": { "type": "array", "items": { "type": "string" } },

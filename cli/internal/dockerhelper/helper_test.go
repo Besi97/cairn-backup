@@ -55,6 +55,9 @@ exit 2
 		t.Fatalf("run: %+v %v", result, err)
 	}
 	data, _ := os.ReadFile(log)
+	if !strings.Contains(string(data), "cairn:test __docker-volume-helper") {
+		t.Fatalf("helper image or entrypoint missing: %s", data)
+	}
 	if strings.Contains(string(data), secret) || !strings.Contains(string(data), "dst=/cairn-volume,readonly,volume-nocopy") {
 		t.Fatalf("unsafe docker arguments: %s", data)
 	}
