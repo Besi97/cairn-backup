@@ -5,9 +5,100 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 )
+
+func TestConcurrentBeginAllowsOnlyOneOwner(t *testing.T) {
+	state := t.TempDir()
+	first, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := Open(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+
+	id := strings.Repeat("a", 64)
+	type attempt struct {
+		intent *Intent
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan attempt, 2)
+	var ready sync.WaitGroup
+	ready.Add(2)
+	for _, store := range []*Store{first, second} {
+		go func() {
+			ready.Done()
+			<-start
+			intent, err := store.Begin(id, "nightly", "cairn-test")
+			results <- attempt{intent, err}
+		}()
+	}
+	ready.Wait()
+	close(start)
+	var winner *Intent
+	var blocked int
+	for range 2 {
+		result := <-results
+		switch {
+		case result.err == nil:
+			if winner != nil {
+				t.Fatal("both callers acquired the same marker")
+			}
+			winner = result.intent
+		case errors.Is(result.err, ErrUncertain):
+			blocked++
+		default:
+			t.Fatalf("unexpected begin error: %v", result.err)
+		}
+	}
+	if winner == nil || blocked != 1 {
+		t.Fatalf("winner %v, blocked %d", winner, blocked)
+	}
+	if !errors.Is(second.CheckWorkflow(id, "nightly"), ErrUncertain) ||
+		!errors.Is(second.CheckConfig(id), ErrUncertain) {
+		t.Fatal("marker did not block workflow and agent checks")
+	}
+	if err := winner.Clear(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMarkerChecksRemainScoped(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	firstID, secondID := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	marker, err := store.Begin(firstID, "nightly", "cairn-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer marker.Clear()
+
+	if !errors.Is(store.CheckWorkflow(firstID, "nightly"), ErrUncertain) {
+		t.Fatal("affected workflow was not blocked")
+	}
+	if err := store.CheckWorkflow(firstID, "weekly"); err != nil {
+		t.Fatalf("unrelated workflow blocked: %v", err)
+	}
+	if err := store.CheckWorkflow(secondID, "nightly"); err != nil {
+		t.Fatalf("unrelated configuration blocked: %v", err)
+	}
+	if !errors.Is(store.CheckConfig(firstID), ErrUncertain) {
+		t.Fatal("affected configuration agent was not blocked")
+	}
+	if err := store.CheckConfig(secondID); err != nil {
+		t.Fatalf("unrelated configuration agent blocked: %v", err)
+	}
+}
 
 func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
 	state := t.TempDir()
