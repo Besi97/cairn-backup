@@ -22,11 +22,18 @@ var ErrRecoveryRequired = errors.New("helper intent may require manual recovery"
 // ErrPersistence marks a possibly incomplete intent written before helper creation.
 var ErrPersistence = errors.New("helper intent persistence failed")
 
-// InspectError reports that workflow intent state could not be inspected.
+// InspectError reports that intent state could not be inspected safely.
 type InspectError struct{ Err error }
 
 func (e *InspectError) Error() string { return fmt.Sprintf("inspect helper intent: %v", e.Err) }
 func (e *InspectError) Unwrap() error { return e.Err }
+
+func stateAccessError(err error) error {
+	if errors.Is(err, os.ErrPermission) {
+		return &InspectError{Err: err}
+	}
+	return err
+}
 
 // Store uses a persistent, private directory, never XDG_RUNTIME_DIR, which may
 // disappear while a Docker container survives a reboot or a Cairn crash.
@@ -62,26 +69,41 @@ func OpenExisting() (*Store, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, stateAccessError(err)
 	}
 	defer base.Close()
+	parent, err := base.Stat()
+	if err != nil {
+		return nil, &InspectError{Err: err}
+	}
+	if !parent.IsDir() {
+		return nil, syscall.ENOTDIR
+	}
 	fd, err := syscall.Openat(int(base.Fd()), "cairn-helper-intents", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if errors.Is(err, syscall.ENOENT) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, &InspectError{Err: err}
 	}
 	dir := os.NewFile(uintptr(fd), "cairn-helper-intents")
 	info, err := base.Stat()
-	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+	if err != nil {
 		dir.Close()
-		return nil, errors.New("helper state parent must be user-owned and not group/world writable")
+		return nil, &InspectError{Err: err}
+	}
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+		dir.Close()
+		return nil, &InspectError{Err: errors.New("helper state parent must be user-owned and not group/world writable")}
 	}
 	info, err = dir.Stat()
-	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
+	if err != nil {
 		dir.Close()
-		return nil, errors.New("helper intent directory must be user-owned with mode 0700")
+		return nil, &InspectError{Err: err}
+	}
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
+		dir.Close()
+		return nil, &InspectError{Err: errors.New("helper intent directory must be user-owned with mode 0700")}
 	}
 	return &Store{dir: dir}, nil
 }
@@ -92,29 +114,36 @@ func Open(state string) (*Store, error) {
 		return nil, errors.New("helper state directory must be absolute")
 	}
 	if err := os.MkdirAll(state, 0700); err != nil {
-		return nil, fmt.Errorf("create helper state parent: %w", err)
+		return nil, stateAccessError(fmt.Errorf("create helper state parent: %w", err))
 	}
 	base, err := os.Open(state)
 	if err != nil {
-		return nil, err
+		return nil, stateAccessError(err)
 	}
 	defer base.Close()
 	info, err := base.Stat()
-	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("helper state parent must be user-owned and not group/world writable")
+	if err != nil {
+		return nil, &InspectError{Err: err}
+	}
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+		return nil, &InspectError{Err: errors.New("helper state parent must be user-owned and not group/world writable")}
 	}
 	if err := syscall.Mkdirat(int(base.Fd()), "cairn-helper-intents", 0700); err != nil && !errors.Is(err, syscall.EEXIST) {
-		return nil, err
+		return nil, stateAccessError(err)
 	}
 	fd, err := syscall.Openat(int(base.Fd()), "cairn-helper-intents", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, err
+		return nil, &InspectError{Err: err}
 	}
 	dir := os.NewFile(uintptr(fd), "cairn-helper-intents")
 	info, err = dir.Stat()
-	if err != nil || !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
+	if err != nil {
 		dir.Close()
-		return nil, errors.New("helper intent directory must be user-owned with mode 0700")
+		return nil, &InspectError{Err: err}
+	}
+	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Sys().(*syscall.Stat_t).Mode&07777 != 0700 {
+		dir.Close()
+		return nil, &InspectError{Err: errors.New("helper intent directory must be user-owned with mode 0700")}
 	}
 	// Make creation of the directory durable before any helper is launched.
 	if err := base.Sync(); err != nil {

@@ -2,6 +2,9 @@ package tui
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,8 +14,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
 const volumeConfig = `version: 1
@@ -45,6 +50,85 @@ func volumeModel(t *testing.T, dir string) Model {
 	m.page = workflowsPage
 	m.refresh()
 	return m
+}
+
+func TestIntentStoreOpenFailureGuidance(t *testing.T) {
+	for _, tc := range []struct {
+		name, problem string
+		docker, want  bool
+	}{
+		{"docker symlink", "symlink", true, true},
+		{"non-docker symlink", "symlink", false, true},
+		{"docker unsafe directory", "unsafe", true, true},
+		{"non-docker unsafe directory", "unsafe", false, true},
+		{"unrelated invalid state path", "not-directory", true, false},
+		{"non-docker invalid state path", "not-directory", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			state := filepath.Join(dir, "state")
+			t.Setenv("XDG_STATE_HOME", state)
+			if tc.problem == "not-directory" {
+				if err := os.WriteFile(state, []byte("private-state"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Mkdir(state, 0700); err != nil {
+					t.Fatal(err)
+				}
+				intentDir := filepath.Join(state, "cairn-helper-intents")
+				if tc.problem == "symlink" {
+					if err := os.Symlink(filepath.Join(dir, "private-target"), intentDir); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if err := os.Mkdir(intentDir, 0700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chmod(intentDir, 0755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			m := volumeModel(t, dir)
+			if !tc.docker {
+				m.selected.Workflows["backup"] = config.Workflow{Stages: []config.Stage{{Tasks: []config.Task{{Type: "compact", Repository: "local"}}}}}
+			}
+			var runErr error
+			m.runs.run = func(ctx context.Context, manual workflow.Manual) (workflow.Result, error) {
+				result, err := manual.Run(ctx, workflow.Executor{Stdout: io.Discard, Stderr: io.Discard})
+				runErr = err
+				return result, err
+			}
+			m, _ = press(m, 's', 0)
+			m, cmd := press(m, 'y', 0)
+			<-m.runs.done
+			for {
+				update := cmd()
+				if progress, ok := update.(manualProgressWait); ok {
+					cmd = progress.next
+					continue
+				}
+				next, _ := m.Update(update)
+				m = next.(Model)
+				break
+			}
+			var inspect *helperintent.InspectError
+			if errors.As(runErr, &inspect) != tc.want || strings.Contains(m.runs.message, helperRecoveryNotice) != tc.want {
+				t.Fatalf("error=%v message=%q", runErr, m.runs.message)
+			}
+			if tc.problem == "symlink" && !errors.Is(runErr, syscall.ENOTDIR) && !errors.Is(runErr, syscall.ELOOP) {
+				t.Fatalf("symlink error cause lost: %v", runErr)
+			}
+			if strings.Contains(m.runs.message, dir) || strings.Contains(m.runs.message, "private-target") {
+				t.Fatalf("private error exposed: %s", m.runs.message)
+			}
+			m.runs.close()
+			m.history.close()
+		})
+	}
 }
 
 func TestDockerVolumeTaskInspector(t *testing.T) {
