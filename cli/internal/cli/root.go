@@ -115,5 +115,6 @@ func newRootCommand(version string) *cobra.Command {
 	cmd.AddCommand(newBackupCommand(), newPruneCommand(), newCompactCommand(), newConfigCommand(), newWorkflowCommand(), newAgentCommand())
 	cmd.AddCommand(newArchiveCommand())
 	cmd.AddCommand(newHistoryCommand())
+	cmd.AddCommand(newVolumeCommand())
 	return cmd
 }

@@ -46,6 +46,15 @@ staging copy. **This is not a snapshot:** concurrent writes can produce
 inconsistent files or application data. Arrange application-level quiescence
 separately if consistency requires it.
 
+Run `cairn volume consumers application-data` to list attached containers,
+including stopped containers, with their state, mount mode and destination.
+In the TUI, select the volume task and press `v` to discover consumers in its
+inspector. Discovery requires Docker access through a local Unix socket.
+Results are a momentary view, not a lock or consistency guarantee; containers
+and mounts may change immediately afterward. Discovery neither stops containers
+nor prevents backing up a shared volume. A failure does not establish that the
+volume has no consumers.
+
 The TUI task inspector shows configured settings. The start confirmation shows
 the volume, repository, prepared image and archive. Progress identifies the
 volume task; helper cleanup is part of that task, not a separate `finally`
