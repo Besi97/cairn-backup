@@ -6,8 +6,10 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/Besi97/cairn-backup/cli/internal/buildinfo"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/cli"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 )
 
 // version is overridden with -ldflags for versioned builds.
@@ -18,8 +20,12 @@ func main() {
 }
 
 func run() int {
+	buildinfo.Version = version
 	ctx, stop := signalContext()
 	defer stop()
+	if len(os.Args) == 2 && os.Args[1] == "__docker-volume-helper" {
+		return dockerhelper.RunInside(ctx, os.Stdin, os.Stderr)
+	}
 	return cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, version)
 }
 

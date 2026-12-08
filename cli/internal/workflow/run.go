@@ -12,6 +12,8 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/drill"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/report"
@@ -20,6 +22,12 @@ import (
 
 type OperationRunner interface {
 	Run(context.Context, borg.Request) (borg.Result, error)
+}
+
+type helperContextKey struct{}
+type helperContext struct {
+	store              *helperintent.Store
+	configID, workflow string
 }
 
 type TaskResult struct {
@@ -94,6 +102,28 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 		return failed, err
 	}
 	defer lock.Close()
+	var intents *helperintent.Store
+	hasDocker := false
+	for _, stage := range plan.Stages {
+		for _, task := range stage {
+			hasDocker = hasDocker || task.Docker != nil
+		}
+	}
+	if hasDocker {
+		intents, err = helperintent.OpenDefault()
+	} else {
+		intents, err = helperintent.OpenExisting()
+	}
+	if err != nil {
+		return failed, err
+	}
+	if intents != nil {
+		defer intents.Close()
+		if err := intents.CheckWorkflow(identity.Digest(), plan.Name); err != nil {
+			return failed, fmt.Errorf("workflow helper safety check: %w", err)
+		}
+	}
+	ctx = context.WithValue(ctx, helperContextKey{}, helperContext{intents, identity.Digest(), plan.Name})
 	files := []*os.File{lock}
 	if e.AgentLock != nil {
 		files = append(files, e.AgentLock)
@@ -307,6 +337,16 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	var recovery *report.Evidence
 	if task.Command != nil {
 		result, err = runCommand(ctx, runner, output, attribution, task.Command)
+	} else if task.Docker != nil {
+		guard, ok := ctx.Value(helperContextKey{}).(helperContext)
+		if !ok {
+			result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
+			err = errors.New("Docker volume backups require a locked workflow")
+		} else {
+			spec := *task.Docker
+			spec.IntentStore, spec.ConfigID, spec.Workflow = guard.store, guard.configID, guard.workflow
+			result, err = dockerhelper.Run(ctx, spec, diagnostics)
+		}
 	} else if task.Drill != nil {
 		borgRunner, ok := runner.(borg.Runner)
 		if !ok {

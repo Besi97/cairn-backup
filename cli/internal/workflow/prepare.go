@@ -7,13 +7,17 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/backup"
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/buildinfo"
 	"github.com/Besi97/cairn-backup/cli/internal/check"
 	"github.com/Besi97/cairn-backup/cli/internal/compact"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/prune"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/assertions"
 	"github.com/Besi97/cairn-backup/cli/internal/recovery/drill"
@@ -36,6 +40,7 @@ type Task struct {
 	Request    borg.Request
 	Drill      *drill.Options
 	Command    *Command
+	Docker     *dockerhelper.Spec
 }
 
 type Command struct {
@@ -86,6 +91,9 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 			}
 			prepared, err := prepareTask(task, repository, selected.Directory, now)
 			if err != nil {
+				if err == errHelperImageVersion {
+					return Plan{}, fmt.Errorf("stage %d task %d: %w", i+1, j+1, err)
+				}
 				// Preparation errors must not quote configured values.
 				return Plan{}, fmt.Errorf("stage %d task %d: cannot prepare %s task", i+1, j+1, task.Type)
 			}
@@ -94,6 +102,20 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 		plan.Stages = append(plan.Stages, tasks)
 	}
 	return plan, nil
+}
+
+var releaseVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$`)
+var errHelperImageVersion = fmt.Errorf("cannot select a Docker helper image for this Cairn version; set image to a trusted, compatible Cairn image")
+
+func helperImage(override, version string) (string, error) {
+	if override != "" {
+		return override, nil
+	}
+	// Release tags include a leading v and are limited to 106 characters.
+	if len(version)+1 > 106 || !releaseVersion.MatchString(version) {
+		return "", errHelperImageVersion
+	}
+	return "ghcr.io/besi97/cairn-backup:v" + version, nil
 }
 
 func prepareCommand(task config.Task, directory string) (Task, error) {
@@ -119,6 +141,32 @@ func prepareCommand(task config.Task, directory string) (Task, error) {
 func prepareTask(task config.Task, repository config.Repository, directory string, now time.Time) (Task, error) {
 	result := Task{Type: task.Type, Repository: task.Repository}
 	switch task.Type {
+	case "docker_volume_backup":
+		image, err := helperImage(task.Image, buildinfo.Version)
+		if err != nil {
+			return Task{}, err
+		}
+		repo, err := borg.PrepareRepository(borg.RepositoryOptions{Repository: repository.Location, IdentityFile: repository.IdentityFile}, directory)
+		if err != nil {
+			return Task{}, err
+		}
+		location := repo.Location
+		local := ""
+		if !repo.Access.SSH {
+			local = strings.TrimPrefix(location, "file://")
+		}
+		prepared, err := backup.Prepare(backup.Options{
+			Repository: location, ArchivePrefix: task.ArchivePrefix, ArchiveName: task.ArchiveName,
+			SourceRoot: "/cairn-volume", Sources: []string{"."}, Excludes: task.Exclude, LockWait: task.LockWait,
+			PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile,
+		}, directory, now)
+		if err != nil {
+			return Task{}, err
+		}
+		prepared.Request.Access.Passphrase = repository.Passphrase
+		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, LocalRepository: local,
+			Request: dockerhelper.Request{Args: prepared.Request.Args, Dir: "/cairn-volume", Access: prepared.Request.Access}}
+		result.Scope = "archive template: " + prepared.Archive + "; live Docker volume (not a snapshot)"
 	case "recovery_check":
 		repo, err := borg.PrepareRepository(borg.RepositoryOptions{Repository: repository.Location, PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile}, directory)
 		if err != nil {
