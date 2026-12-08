@@ -340,10 +340,17 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 		request.Progress = func(progress borg.Progress) error { return output.Progress(id, attribution, progress) }
 		result, err = runner.Run(ctx, request)
 	}
+	// Match stage aggregation: a child signal alone is not workflow cancellation.
+	cancelErr := ctx.Err()
+	canceled := result.Outcome == borg.Interrupted && cancelErr != nil && errors.Is(err, cancelErr)
 	outputErr := diagnostics.Flush()
 	output.FinishTask(id)
 	if outputErr = errors.Join(outputErr, output.Err()); outputErr != nil {
-		result.Outcome = borg.Failure
+		if canceled {
+			outputErr = &borg.SecondaryError{Err: outputErr}
+		} else {
+			result.Outcome = borg.Failure
+		}
 		err = errors.Join(err, outputErr)
 	}
 	outcome := "failed"
@@ -360,7 +367,11 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 	}
 	writer := output.Writer(true, label)
 	if _, outputErr := fmt.Fprintln(writer, outcome); outputErr != nil {
-		result.Outcome = borg.Failure
+		if canceled {
+			outputErr = &borg.SecondaryError{Err: outputErr}
+		} else {
+			result.Outcome = borg.Failure
+		}
 		err = errors.Join(err, outputErr)
 	}
 	return TaskResult{Result: result, Err: err, Recovery: recovery}
