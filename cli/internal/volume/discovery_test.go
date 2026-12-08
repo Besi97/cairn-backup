@@ -46,11 +46,45 @@ func TestDiscoverCancellation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 	_, err := Discover(ctx, "shared")
-	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("discovery did not stop on cancellation: %v", err)
 	}
 }
 
+func TestDiscoverCanceled(t *testing.T) {
+	dir := t.TempDir()
+	script := "#!/bin/sh\n: > \"$READY\"\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	ready := filepath.Join(dir, "ready")
+	t.Setenv("READY", ready)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := Discover(ctx, "shared"); done <- err }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Docker command did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected canceled error, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Docker command did not stop")
+	}
+}
 func TestDiscoverBatches(t *testing.T) {
 	dir := t.TempDir()
 	script := `#!/bin/sh

@@ -1,9 +1,7 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/Besi97/cairn-backup/cli/internal/config"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
@@ -18,10 +16,6 @@ func newVolumeCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rows, err := volume.Discover(cmd.Context(), args[0])
 			if err != nil {
-				var dockerErr *volume.DockerError
-				if errors.As(err, &dockerErr) && strings.TrimSpace(dockerErr.Stderr) != "" {
-					err = fmt.Errorf("%w: %s", err, config.DisplayText(dockerErr.Stderr))
-				}
 				return &exitError{code: exitFailure, err: err}
 			}
 			for _, row := range rows {

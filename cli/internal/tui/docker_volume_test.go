@@ -147,6 +147,11 @@ func TestDockerVolumeTaskInspector(t *testing.T) {
 
 func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
+	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	defer m.volumeDiscovery.close()
 	m, _ = press(m, tea.KeyEnter, 0)
 	m, _ = press(m, tea.KeyEnter, 0)
 	m, cmd := press(m, 'v', 0)
@@ -163,12 +168,97 @@ func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
 	if next.(Model).volumeErr != nil {
 		t.Fatal("stale result replaced current discovery")
 	}
-	next, _ = m.Update(volumeResult{job: m.volumeJob, err: &volume.DockerError{Operation: "inspect", Err: errors.New("failed"), Stderr: "secret\x1b[31m"}})
+	next, _ = m.Update(volumeResult{job: m.volumeJob, err: errors.New("secret\x1b[31m")})
 	m = next.(Model)
 	contains(t, m, "Discovery failed")
 	if strings.Contains(m.View().Content, "secret") {
 		t.Fatal("Docker diagnostics exposed in TUI")
 	}
+}
+
+func TestVolumeDiscoveryCancelsOnNavigationAndQuit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  rune
+		mod  tea.KeyMod
+	}{
+		{"back", tea.KeyEscape, 0},
+		{"tab", tea.KeyTab, 0},
+		{"help", '?', 0},
+		{"quit", 'q', 0},
+		{"interrupt", 'c', tea.ModCtrl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			m, _ = press(m, tea.KeyEnter, 0)
+			m, _ = press(m, tea.KeyEnter, 0)
+			started, stopped := make(chan struct{}), make(chan struct{})
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				close(started)
+				<-ctx.Done()
+				close(stopped)
+				return nil, ctx.Err()
+			}
+			defer m.volumeDiscovery.close()
+			m, cmd := press(m, 'v', 0)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("discovery did not start")
+			}
+			m, _ = press(m, tc.key, tc.mod)
+			select {
+			case <-stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("discovery was not canceled")
+			}
+			if m.volumeLoading {
+				t.Fatal("discovery still shown as loading")
+			}
+			next, _ := m.Update(cmd())
+			if next.(Model).volumeErr != nil {
+				t.Fatal("canceled discovery replaced current state")
+			}
+		})
+	}
+}
+
+func TestVolumeDiscoveryReplacesPrevious(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, _ = press(m, tea.KeyEnter, 0)
+	started := make(chan context.Context, 2)
+	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+		started <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	defer m.volumeDiscovery.close()
+	m, first := press(m, 'v', 0)
+	var firstCtx context.Context
+	select {
+	case firstCtx = <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first discovery did not start")
+	}
+	m, second := press(m, 'v', 0)
+	select {
+	case <-firstCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("first discovery was not canceled")
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("replacement did not start")
+	}
+	next, _ := m.Update(first())
+	m = next.(Model)
+	if !m.volumeLoading {
+		t.Fatal("stale result stopped replacement")
+	}
+	m, _ = press(m, 'q', 0)
+	_ = second()
 }
 
 func TestDockerVolumeLockedExecutionAndHistory(t *testing.T) {

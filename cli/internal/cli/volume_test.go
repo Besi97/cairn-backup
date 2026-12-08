@@ -34,7 +34,7 @@ esac
 
 func TestVolumeConsumersDockerError(t *testing.T) {
 	dir := t.TempDir()
-	script := "#!/bin/sh\nprintf 'permission denied\\033[31m\\n' >&2\nexit 1\n"
+	script := "#!/bin/sh\nprintf 'permission denied secret-token\\033[31m\\n' >&2\nexit 1\n"
 	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +42,7 @@ func TestVolumeConsumersDockerError(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "unix:///test.sock")
 	var out, diagnostic bytes.Buffer
 	code := Run(context.Background(), []string{"volume", "consumers", "shared"}, &out, &diagnostic, "test")
-	if code != exitFailure || !strings.Contains(diagnostic.String(), `permission denied\x1b[31m`) || strings.Contains(diagnostic.String(), "\x1b") {
+	if code != exitFailure || !strings.Contains(diagnostic.String(), "inspect Docker volume: failed; check Docker access") || strings.Contains(diagnostic.String(), "secret-token") || strings.Contains(diagnostic.String(), "\x1b") {
 		t.Fatalf("code=%d stderr=%q", code, diagnostic.String())
 	}
 }

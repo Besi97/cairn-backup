@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -19,15 +19,24 @@ type Consumer struct {
 	Name, ID, State, Destination, Mode string
 }
 
-// DockerError keeps daemon diagnostics separate from the generic error so
-// interactive callers can choose whether it is safe to display them.
+// DockerError identifies the failed operation without exposing Docker output.
 type DockerError struct {
 	Operation string
 	Err       error
-	Stderr    string
 }
 
-func (e *DockerError) Error() string { return fmt.Sprintf("%s: %v", e.Operation, e.Err) }
+func (e *DockerError) Error() string {
+	switch {
+	case errors.Is(e.Err, context.Canceled):
+		return e.Operation + ": canceled"
+	case errors.Is(e.Err, context.DeadlineExceeded):
+		return e.Operation + ": deadline exceeded"
+	case errors.Is(e.Err, exec.ErrNotFound):
+		return e.Operation + ": Docker CLI not found"
+	default:
+		return e.Operation + ": failed; check Docker access and volume/container availability"
+	}
+}
 func (e *DockerError) Unwrap() error { return e.Err }
 
 // Discover returns one row per matching mount, including stopped containers.
@@ -43,14 +52,12 @@ func Discover(ctx context.Context, name string) ([]Consumer, error) {
 		return nil, errors.New("Docker discovery requires a local Unix socket")
 	}
 	run := func(operation string, args ...string) ([]byte, error) {
-		out, err := exec.CommandContext(ctx, "docker", append([]string{"--host", host}, args...)...).Output()
+		cmd := exec.CommandContext(ctx, "docker", append([]string{"--host", host}, args...)...)
+		// Arbitrary daemon output may contain credentials; don't expose it.
+		cmd.Stderr = io.Discard
+		out, err := cmd.Output()
 		if err != nil {
-			var exit *exec.ExitError
-			diagnostic := ""
-			if errors.As(err, &exit) {
-				diagnostic = strings.TrimSpace(string(exit.Stderr))
-			}
-			return nil, &DockerError{Operation: operation, Err: err, Stderr: diagnostic}
+			return nil, &DockerError{Operation: operation, Err: errors.Join(err, ctx.Err())}
 		}
 		return out, nil
 	}

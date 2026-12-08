@@ -17,12 +17,64 @@ type volumeResult struct {
 	err  error
 }
 
-func discoverVolume(parent context.Context, job int, name string) tea.Cmd {
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+type volumeJob struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	result chan volumeResult
+}
+
+type volumeDiscovery struct {
+	ctx    context.Context
+	job    *volumeJob
+	source func(context.Context, string) ([]volume.Consumer, error)
+}
+
+func newVolumeDiscovery() *volumeDiscovery {
+	return &volumeDiscovery{ctx: context.Background(), source: volume.Discover}
+}
+
+func (d *volumeDiscovery) stop() {
+	if d.job != nil {
+		d.job.cancel()
+	}
+}
+
+func (d *volumeDiscovery) close() {
+	d.stop()
+	if d.job != nil {
+		<-d.job.done
+	}
+}
+
+func (d *volumeDiscovery) start(id int, name string) tea.Cmd {
+	previous := d.job
+	d.stop()
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	job := &volumeJob{cancel: cancel, done: make(chan struct{}), result: make(chan volumeResult, 1)}
+	d.job = job
+	source := d.source
+	go func() {
+		defer close(job.done)
 		defer cancel()
-		rows, err := volume.Discover(ctx, name)
-		return volumeResult{job, rows, err}
+		if previous != nil {
+			<-previous.done
+		}
+		if ctx.Err() != nil {
+			job.result <- volumeResult{job: id, err: ctx.Err()}
+			return
+		}
+		rows, err := source(ctx, name)
+		job.result <- volumeResult{job: id, rows: rows, err: err}
+	}()
+	return func() tea.Msg { return <-job.result }
+}
+
+func (m *Model) stopVolume() {
+	m.volumeDiscovery.stop()
+	if m.volumeLoading {
+		m.volumeJob++
+		m.volumeLoading = false
+		m.volumeName = ""
 	}
 }
 
