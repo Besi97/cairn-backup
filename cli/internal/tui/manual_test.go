@@ -146,7 +146,7 @@ func TestCleanupConfirmationAndInspector(t *testing.T) {
 func TestDockerVolumePlanAndProgress(t *testing.T) {
 	m := manualModel(t)
 	m.selected.Workflows["alpha"] = config.Workflow{Stages: []config.Stage{
-		{Tasks: []config.Task{{Type: "docker_volume_backup", Repository: "repo", Volume: "app-data", Image: "cairn:test", ArchiveName: "daily"}}},
+		{Tasks: []config.Task{{Type: "docker_volume_backup", Repository: "repo", Volume: "app-data", Image: "cairn:test", ArchiveName: "daily", StopContainers: []string{"app", "worker"}}}},
 		{Tasks: []config.Task{{Type: "compact", Repository: "repo"}}},
 	}}
 	plan, err := workflow.Prepare(m.selected, "alpha", time.Now())
@@ -155,7 +155,7 @@ func TestDockerVolumePlanAndProgress(t *testing.T) {
 	}
 	m.prepared = &workflow.Manual{Plan: plan}
 	text := m.confirmation()
-	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2"} {
+	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2", "Stop targets: app, worker", "restarted during task cleanup"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in %q", want, text)
 		}
@@ -216,7 +216,7 @@ func TestManualPersistenceFailureGuidance(t *testing.T) {
 	}
 	msg := r.start(workflow.Manual{})().(manualDone).message
 	r.close()
-	for _, want := range []string{"FAILED", "An incomplete marker may not identify the helper", "absolute XDG_STATE_HOME", "absolute HOME"} {
+	for _, want := range []string{"FAILED", "An incomplete marker may not identify all containers", "absolute XDG_STATE_HOME", "absolute HOME"} {
 		if !strings.Contains(msg, want) {
 			t.Fatalf("missing %q: %q", want, msg)
 		}

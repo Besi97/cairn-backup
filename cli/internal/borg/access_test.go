@@ -226,6 +226,8 @@ func TestAccessCleanup(t *testing.T) {
 
 func TestCanceledAccessCleanup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "passphrase")
+	// Keep the fake process alive until cancellation reaches it.
+	t.Setenv("FAKE_RELEASE", filepath.Join(t.TempDir(), "never-released"))
 	if err := os.WriteFile(path, []byte("secret"), 0600); err != nil {
 		t.Fatal(err)
 	}

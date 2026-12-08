@@ -48,27 +48,28 @@ type RecoveryTask struct {
 // Incomplete means no terminal event was recorded, not that work is still alive.
 // Partial means an event sequence gap was observed; counts may be incomplete.
 type Summary struct {
-	RunID           string            `json:"run_id"`
-	ConfigID        string            `json:"config_id,omitempty"`
-	Workflow        string            `json:"workflow,omitempty"`
-	Operation       string            `json:"operation,omitempty"`
-	Source          lifecycle.Source  `json:"source"`
-	ScheduledAt     time.Time         `json:"scheduled_at,omitempty"`
-	Preview         bool              `json:"preview,omitempty"`
-	FirstObserved   time.Time         `json:"first_observed"`
-	LastObserved    time.Time         `json:"last_observed"`
-	StartedAt       *time.Time        `json:"started_at,omitempty"`
-	FinishedAt      *time.Time        `json:"finished_at,omitempty"`
-	Sequence        uint64            `json:"sequence"`
-	Outcome         lifecycle.Outcome `json:"outcome,omitempty"`
-	Reason          lifecycle.Reason  `json:"reason,omitempty"`
-	Incomplete      bool              `json:"incomplete"`
-	Partial         bool              `json:"partial,omitempty"`
-	Tasks           TaskCounts        `json:"tasks"`
-	Cleanup         TaskCounts        `json:"cleanup,omitempty"`
-	Execution       *runlock.Evidence `json:"execution,omitempty"`
-	Recovery        []RecoveryTask    `json:"recovery,omitempty"`
-	RecoveryOmitted uint64            `json:"recovery_omitted,omitempty"`
+	RunID               string            `json:"run_id"`
+	ConfigID            string            `json:"config_id,omitempty"`
+	Workflow            string            `json:"workflow,omitempty"`
+	Operation           string            `json:"operation,omitempty"`
+	Source              lifecycle.Source  `json:"source"`
+	ScheduledAt         time.Time         `json:"scheduled_at,omitempty"`
+	Preview             bool              `json:"preview,omitempty"`
+	FirstObserved       time.Time         `json:"first_observed"`
+	LastObserved        time.Time         `json:"last_observed"`
+	StartedAt           *time.Time        `json:"started_at,omitempty"`
+	FinishedAt          *time.Time        `json:"finished_at,omitempty"`
+	Sequence            uint64            `json:"sequence"`
+	Outcome             lifecycle.Outcome `json:"outcome,omitempty"`
+	Reason              lifecycle.Reason  `json:"reason,omitempty"`
+	Incomplete          bool              `json:"incomplete"`
+	Partial             bool              `json:"partial,omitempty"`
+	Tasks               TaskCounts        `json:"tasks"`
+	Cleanup             TaskCounts        `json:"cleanup,omitempty"`
+	TaskCleanupFailures uint64            `json:"task_cleanup_failures,omitempty"`
+	Execution           *runlock.Evidence `json:"execution,omitempty"`
+	Recovery            []RecoveryTask    `json:"recovery,omitempty"`
+	RecoveryOmitted     uint64            `json:"recovery_omitted,omitempty"`
 }
 
 type snapshot struct {
@@ -378,6 +379,8 @@ func (s *Store) Observe(event lifecycle.Event) error {
 		case lifecycle.Skipped:
 			run.Cleanup.Skipped++
 		}
+	case lifecycle.TaskCleanupFailed:
+		run.TaskCleanupFailures++
 	}
 	if event.Recovery != nil {
 		if evidenceErr != nil || event.Kind != lifecycle.TaskFinished || event.Stage <= 0 || event.Task <= 0 || len(run.Recovery) >= MaxRecoveryTasks {
@@ -504,7 +507,7 @@ func validEvent(e lifecycle.Event) bool {
 	switch e.Kind {
 	case lifecycle.RunStarted, lifecycle.RunFinished, lifecycle.RunSkipped,
 		lifecycle.StageStarted, lifecycle.StageFinished, lifecycle.StageSkipped,
-		lifecycle.TaskStarted, lifecycle.TaskFinished, lifecycle.TaskSkipped,
+		lifecycle.TaskStarted, lifecycle.TaskFinished, lifecycle.TaskSkipped, lifecycle.TaskCleanupFailed,
 		lifecycle.CleanupStarted, lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
 	default:
 		return false

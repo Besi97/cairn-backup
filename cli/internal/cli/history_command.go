@@ -73,13 +73,14 @@ func writeHistory(out io.Writer, runs []history.Observation, incomplete bool) er
 			"  outcome=%s incomplete=%t partial=%t reason=%q owner=%s lock=%s\n"+
 			"  observed=%s first=%s started=%s finished=%s due=%s sequence=%d\n"+
 			"  tasks: success=%d warning=%d failure=%d interrupted=%d skipped=%d\n"+
-			"  cleanup: success=%d failure=%d interrupted=%d skipped=%d\n",
+			"  cleanup: success=%d failure=%d interrupted=%d skipped=%d\n"+
+			"  task cleanup failures=%d\n",
 			s.RunID, s.Workflow, s.Operation, s.Source, s.Preview, config,
 			outcome, s.Incomplete, s.Partial, s.Reason, run.Owner, run.Lock,
 			historyTime(&s.LastObserved), historyTime(&s.FirstObserved), historyTime(s.StartedAt),
 			historyTime(s.FinishedAt), historyTime(&s.ScheduledAt), s.Sequence,
 			s.Tasks.Success, s.Tasks.Warning, s.Tasks.Failure, s.Tasks.Interrupted, s.Tasks.Skipped,
-			s.Cleanup.Success, s.Cleanup.Failure, s.Cleanup.Interrupted, s.Cleanup.Skipped); err != nil {
+			s.Cleanup.Success, s.Cleanup.Failure, s.Cleanup.Interrupted, s.Cleanup.Skipped, s.TaskCleanupFailures); err != nil {
 			return err
 		}
 		for _, r := range s.Recovery {

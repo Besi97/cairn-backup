@@ -35,6 +35,7 @@ func Handler(c *Collector) http.Handler {
 		for _, def := range []struct{ name, help, typ string }{
 			{"cairn_workflow_events_total", "Locally observed terminal events by outcome since agent start.", "counter"},
 			{"cairn_workflow_busy_total", "Locally observed busy rejections since agent start.", "counter"},
+			{"cairn_workflow_task_cleanup_failures_total", "Locally observed task cleanup failures since agent start.", "counter"},
 			{"cairn_workflow_in_flight", "Locally observed active runs, a lower bound when unknown.", "gauge"},
 			{"cairn_workflow_in_flight_known", "Whether the local active count is known.", "gauge"},
 			{"cairn_workflow_last_finished_timestamp_seconds", "Latest known workflow terminal time.", "gauge"},
@@ -55,6 +56,7 @@ func Handler(c *Collector) http.Handler {
 				fmt.Fprintf(w, "cairn_workflow_events_total{%s,outcome=%q} %d\n", label, o.name, o.count)
 			}
 			fmt.Fprintf(w, "cairn_workflow_busy_total{%s} %d\ncairn_workflow_in_flight{%s} %d\ncairn_workflow_in_flight_known{%s} %d\n", label, x.Busy, label, x.InFlight, label, boolValue(x.InFlightKnown))
+			fmt.Fprintf(w, "cairn_workflow_task_cleanup_failures_total{%s} %d\n", label, x.TaskCleanupFailures)
 			if !x.LastFinished.IsZero() {
 				fmt.Fprintf(w, "cairn_workflow_last_finished_timestamp_seconds{%s} %s\n", label, seconds(x.LastFinished.UnixNano()))
 				switch x.LastOutcome {

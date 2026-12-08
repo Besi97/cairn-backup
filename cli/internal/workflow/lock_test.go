@@ -50,6 +50,15 @@ func TestLockedWorkflowRejectsUncertainHelper(t *testing.T) {
 	if !errors.Is(err, helperintent.ErrUncertain) || result.Outcome != borg.Failure {
 		t.Fatalf("uncertain helper: %+v, %v", result, err)
 	}
+	// The workflow guard remains local even though the agent guard covers the
+	// entire configuration. An unrelated workflow must not be serialized.
+	result, err = (Executor{}).RunLocked(t.Context(), id, Plan{Name: "weekly"})
+	if err != nil || result.Outcome != borg.Success {
+		t.Fatalf("unrelated workflow: %+v, %v", result, err)
+	}
+	if !errors.Is(intents.CheckConfig(id.Digest()), helperintent.ErrUncertain) {
+		t.Fatal("agent guard must still block the affected configuration")
+	}
 	if err := marker.Clear(); err != nil {
 		t.Fatal(err)
 	}

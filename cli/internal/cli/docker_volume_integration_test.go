@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,7 +15,75 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
+	"github.com/Besi97/cairn-backup/cli/internal/history"
+	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 )
+
+func TestDockerTaskCleanupFailureHistory(t *testing.T) {
+	for _, mode := range []string{"restart", "remove", "remove-no-stops"} {
+		t.Run(mode, func(t *testing.T) {
+			base := t.TempDir()
+			t.Setenv("HOME", base)
+			t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("PATH", base+":"+os.Getenv("PATH"))
+			t.Setenv("TEST_MODE", mode)
+			id := strings.Repeat("a", 64)
+			script := fmt.Sprintf(`#!/bin/sh
+case "$3" in
+  inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+  start) if [ "$4" = '%s' ] && [ "$TEST_MODE" = restart ]; then exit 1; fi; cat >/dev/null ;;
+  rm) case "$TEST_MODE" in remove|remove-no-stops) exit 1;; esac ;;
+esac
+exit 0
+`, id, id)
+			if err := os.WriteFile(filepath.Join(base, "docker"), []byte(script), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(base, "repo"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			config := `version: 1
+repositories:
+  local: {location: ./repo}
+workflows:
+  backup:
+    stages:
+      - tasks:
+          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: test, stop_containers: [app]}
+      - tasks:
+          - {type: command, program: /bin/true}
+`
+			if mode == "remove-no-stops" {
+				config = strings.Replace(config, ", stop_containers: [app]", "", 1)
+			}
+			path := filepath.Join(base, "config.yaml")
+			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var events []lifecycle.Event
+			ctx := lifecycle.WithObserver(t.Context(), func(e lifecycle.Event) error { events = append(events, e); return nil })
+			var stdout, stderr bytes.Buffer
+			if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
+				t.Fatalf("cleanup failure reported as success: %s", &stderr)
+			}
+			store, err := history.OpenReadOnly()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			runs, err := store.List()
+			if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Failure || runs[0].TaskCleanupFailures != 1 ||
+				runs[0].Tasks.Success != 1 || runs[0].Tasks.Skipped != 1 || runs[0].Cleanup.Failure != 0 || runs[0].Partial {
+				t.Fatalf("history %+v: %v, events %+v", runs, err, events)
+			}
+		})
+	}
+}
 
 func TestDockerVolumeInspectCancellationReportsIntentError(t *testing.T) {
 	base := t.TempDir()
@@ -172,7 +241,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatal("integration test requires a local Unix-socket daemon")
 	}
 	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Minute)
 	defer cancel()
 	docker := func(args ...string) string {
 		t.Helper()
@@ -190,6 +259,12 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	t.Cleanup(func() { exec.Command("docker", "volume", "rm", restored).Run() })
 	docker("run", "--rm", "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sh", "-c", "printf 'volume contents\\n' > /data/payload")
 	docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data", "alpine:3.22", "chmod", "777", "/data")
+	app, worker, stopped := "cairn-196-app-"+suffix, "cairn-196-worker-"+suffix, "cairn-196-stopped-"+suffix
+	for _, name := range []string{app, worker, stopped} {
+		docker("create", "--name", name, "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sleep", "3600")
+		t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	}
+	docker("start", app, worker)
 	base := t.TempDir()
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
@@ -205,7 +280,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	uid := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
 	mount := "type=bind,src=" + repo + ",dst=/repo"
 	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image, "init", "--encryption=repokey", "/repo")
-	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, volume: %q, image: %q, archive_name: test}\n", source, image)
+	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, volume: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", source, image, app, worker, stopped)
 	path := filepath.Join(base, "config.yaml")
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -218,6 +293,11 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
 		t.Fatal("missing volume unexpectedly succeeded")
 	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("after missing volume: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -225,6 +305,11 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	stderr.Reset()
 	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code != 0 {
 		t.Fatalf("workflow exit %d: %s %s", code, &stdout, &stderr)
+	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("%s running = %s, want %s", tc.name, got, tc.state)
+		}
 	}
 	// The archived volume root is root-owned. Restore as root so Borg can
 	// recreate its ownership and mode before extracting the payload.
@@ -236,6 +321,152 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	listing := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "find", "/data", "-mindepth", "1")
 	if listing != "/data/payload\n" {
 		t.Fatalf("restored paths: %q", listing)
+	}
+	// Reusing the archive name makes real Borg fail after the helper starts.
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
+		t.Fatal("duplicate archive unexpectedly succeeded")
+	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("after failed backup: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
+	// Hold a real Borg repository lock so the real helper remains active while
+	// we inspect the stopped targets and cancel its waiting Borg process.
+	lockName := "cairn-196-lock-" + suffix
+	docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
+		"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
+		image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 240")
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
+	lockReady := false
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		if strings.Contains(docker("logs", lockName), "LOCKED") {
+			lockReady = true
+			break
+		}
+	}
+	if !lockReady {
+		t.Fatal("Borg lock holder did not become ready")
+	}
+	cancelConfig := strings.Replace(config, "archive_name: test", "archive_name: cancel-test, lock_wait: 180", 1)
+	if err := os.WriteFile(path, []byte(cancelConfig), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	stdout.Reset()
+	stderr.Reset()
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(cancelCtx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
+	}()
+	finished := false
+	defer func() {
+		if !finished {
+			cancelRun(nil)
+			<-done
+		}
+	}()
+	var helper string
+	var lastObservation string
+	observed := false
+	// Docker's default stop grace period can consume ten seconds per target.
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		select {
+		case code := <-done:
+			finished = true
+			t.Fatalf("workflow exited before running helper was observed: code=%d stderr=%s", code, &stderr)
+		default:
+		}
+		markers, _ := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+		if len(markers) != 1 {
+			lastObservation = fmt.Sprintf("intent markers: %d", len(markers))
+			continue
+		}
+		raw, err := os.ReadFile(markers[0])
+		if err != nil {
+			continue
+		}
+		var record struct {
+			Helper string `json:"helper"`
+		}
+		if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
+			continue
+		}
+		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "pid,args").CombinedOutput()
+		lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
+		if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
+			continue
+		}
+		helper = record.Helper
+		for _, name := range []string{app, worker, stopped} {
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
+				t.Fatalf("while Borg is running: %s running = %s, want false", name, got)
+			}
+		}
+		observed = true
+		break
+	}
+	if !observed {
+		cancelRun(nil)
+		code := <-done
+		finished = true
+		t.Fatalf("did not observe a running Borg create in the Docker helper: %s; exit=%d stderr=%s", lastObservation, code, &stderr)
+	}
+	cancelRun(cancellation.Signal(syscall.SIGINT))
+	code := <-done
+	finished = true
+	if code != 130 {
+		t.Fatalf("cancelled helper: code=%d stderr=%s", code, &stderr)
+	}
+	if out := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+helper+"$", "--format", "{{.Names}}")); out != "" {
+		t.Fatalf("helper still exists after cancellation: %s", out)
+	}
+	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("after cancellation: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
+	docker("rm", "-f", lockName)
+
+	// Inject a Docker CLI failure for one restart; this is not a daemon-side
+	// restart failure. All other operations use the real CLI and daemon.
+	realDocker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	appID := strings.TrimSpace(docker("inspect", "--format", "{{.Id}}", app))
+	bin := filepath.Join(base, "bin")
+	if err := os.Mkdir(bin, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := fmt.Sprintf(`#!/bin/sh
+if [ "$TEST_DOCKER_MODE" = restart ] && [ "$3" = start ] && [ "$4" = '%s' ]; then exit 1; fi
+exec %q "$@"
+`, appID, realDocker)
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("TEST_DOCKER_MODE", "restart")
+	if err := os.WriteFile(path, []byte(strings.Replace(config, "archive_name: test", "archive_name: restart-failure", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
+		t.Fatal("restart failure unexpectedly succeeded")
+	}
+	for _, tc := range []struct{ name, state string }{{app, "false"}, {worker, "true"}, {stopped, "false"}} {
+		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+			t.Fatalf("after restart failure: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
+	markers, err := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("restart failure marker: %v %v", markers, err)
 	}
 }
 

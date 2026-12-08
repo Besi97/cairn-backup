@@ -29,9 +29,10 @@ func TestHandlerVisibilityAndEscaping(t *testing.T) {
 	}
 	now := time.Unix(1700000000, 0)
 	c.Observe(lifecycle.Event{ConfigID: "secret-config-identity", Workflow: "daily\"\\\nname", RunID: "run", Kind: lifecycle.RunStarted, Time: now})
+	c.Observe(lifecycle.Event{ConfigID: "secret-config-identity", Workflow: "daily\"\\\nname", RunID: "run", Kind: lifecycle.TaskCleanupFailed, Outcome: lifecycle.Failure, Time: now})
 	c.Observe(lifecycle.Event{ConfigID: "secret-config-identity", Workflow: "daily\"\\\nname", RunID: "run", Kind: lifecycle.RunFinished, Outcome: lifecycle.Success, Time: now.Add(time.Second)})
 	body = get()
-	for _, want := range []string{`outcome="success"} 1`, `cairn_workflow_last_success_timestamp_seconds{workflow="daily\"\\\nname"} 1700000001`, `cairn_workflow_last_duration_seconds{workflow="daily\"\\\nname"} 1`} {
+	for _, want := range []string{`outcome="success"} 1`, `cairn_workflow_last_success_timestamp_seconds{workflow="daily\"\\\nname"} 1700000001`, `cairn_workflow_last_duration_seconds{workflow="daily\"\\\nname"} 1`, `cairn_workflow_task_cleanup_failures_total{workflow="daily\"\\\nname"} 1`} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing %q in %s", want, body)
 		}

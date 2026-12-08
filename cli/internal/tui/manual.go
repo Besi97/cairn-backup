@@ -99,7 +99,7 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	return waitManual(result, progress)
 }
 
-const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent without confirming the helper is absent. An incomplete marker may not identify the helper. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
+const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent until the helper is absent and target containers are safely recovered. An incomplete marker may not identify all containers. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
 
 func waitManual(result <-chan manualDone, progress <-chan manualProgress) tea.Cmd {
 	return func() tea.Msg {
@@ -140,6 +140,8 @@ func progressMessage(event lifecycle.Event) string {
 			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 		}
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
+	case lifecycle.TaskCleanupFailed:
+		return fmt.Sprintf("RUNNING: stage %d task %d Docker cleanup failed; manual recovery may be required.", event.Stage, event.Task)
 	case lifecycle.CleanupStarted:
 		if event.CleanupPhase == "finally" {
 			return fmt.Sprintf("RUNNING: finally task %d started.", event.Task)
@@ -182,6 +184,13 @@ func (m Model) confirmation() string {
 					j+1, config.DisplayText(task.Repository), config.DisplayText(task.Docker.Volume),
 					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
 					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
+				if len(task.Docker.StopContainers) > 0 {
+					var targets []string
+					for _, target := range task.Docker.StopContainers {
+						targets = append(targets, config.DisplayText(target))
+					}
+					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Containers stopped by this task are restarted during task cleanup; recovery may be required.")
+				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}

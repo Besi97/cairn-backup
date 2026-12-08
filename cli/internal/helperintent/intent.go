@@ -2,8 +2,10 @@
 package helperintent
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -272,6 +274,53 @@ func persist(file, dir *os.File, helper string) error {
 type Intent struct {
 	store *Store
 	name  string
+}
+
+// Record is an operator-readable snapshot. A requested action is deliberately
+// not proof of its result; interrupted actions always require investigation.
+type Record struct {
+	Version     int      `json:"version"`
+	Helper      string   `json:"helper"`
+	HelperState string   `json:"helper_state"`
+	Targets     []Target `json:"targets"`
+}
+
+type Target struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+}
+
+// WriteRecord replaces the marker atomically and durably. If interrupted, the
+// old or new marker remains; neither is interpreted as an instruction to replay.
+func (i *Intent) WriteRecord(record Record) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
+	var random [16]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		return err
+	}
+	temp := ".update-" + hex.EncodeToString(random[:])
+	fd, err := syscall.Openat(int(i.store.dir.Fd()), temp, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return errors.Join(ErrPersistence, ErrRecoveryRequired, err)
+	}
+	defer syscall.Unlinkat(int(i.store.dir.Fd()), temp)
+	file := os.NewFile(uintptr(fd), temp)
+	_, writeErr := file.Write(append(data, '\n'))
+	syncErr := file.Sync()
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return errors.Join(ErrPersistence, ErrRecoveryRequired, err)
+	}
+	if err := syscall.Renameat(int(i.store.dir.Fd()), temp, int(i.store.dir.Fd()), i.name); err != nil {
+		return errors.Join(ErrPersistence, ErrRecoveryRequired, err)
+	}
+	if err := i.store.dir.Sync(); err != nil {
+		return errors.Join(ErrPersistence, ErrRecoveryRequired, err)
+	}
+	return nil
 }
 
 // Clear is only safe after confirmed helper removal, while the workflow lock

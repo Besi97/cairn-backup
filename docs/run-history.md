@@ -207,6 +207,12 @@ storage failures return only `history.ErrUnavailable`. The JSON envelope has
 `version: 1` and `runs`; the optional `execution` object preserves readability of
 older summaries by current readers. Older binaries may refuse the extended
 snapshot rather than silently erase evidence. Unsupported versions fail closed.
+In particular, after a task cleanup failure has been recorded, the optional
+`task_cleanup_failures` field makes the snapshot unreadable to older binaries
+that reject unknown fields. On downgrade, history is unavailable and those
+binaries cannot update it until the extended snapshot is no longer used.
+This does not block workflow execution; retain the snapshot if the evidence is
+needed. Snapshots without that field remain readable subject to other extensions.
 
 `lifecycle.Event.ConfigID` is populated from `runlock.Identity.Digest()` at the
 configured execution boundary, including scheduled preparation failures and

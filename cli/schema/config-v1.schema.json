@@ -230,6 +230,7 @@
         "type": { "const": "docker_volume_backup" },
         "repository": { "$ref": "#/$defs/nonemptyString" },
         "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
+        "stop_containers": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" }, "description": "Explicit container names or IDs to stop for the backup and restart if this run stopped them." },
         "image": { "$ref": "#/$defs/nonemptyString", "description": "Trusted compatible Cairn helper image. Defaults to the official image tagged with the running release version; set explicitly for development builds or a custom image or digest." },
         "archive_prefix": { "$ref": "#/$defs/nonemptyString" },
         "archive_name": { "$ref": "#/$defs/nonemptyString" },

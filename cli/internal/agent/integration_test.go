@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -136,6 +137,65 @@ func TestScheduledFinallyFailurePreservesOutcomeAndHistory(t *testing.T) {
 	if run.Outcome != lifecycle.Success || run.Source != lifecycle.Scheduled || run.Incomplete ||
 		run.Tasks.Success != 1 || run.Cleanup.Failure != 1 {
 		t.Fatalf("inconsistent history: %+v", run)
+	}
+}
+
+func TestScheduledDockerTaskCleanupFailureIsReported(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	t.Setenv("PATH", base+":"+os.Getenv("PATH"))
+	id := strings.Repeat("a", 64)
+	script := fmt.Sprintf(`#!/bin/sh
+case "$3" in
+ inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+ start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null ;;
+esac
+exit 0
+`, id, id)
+	if err := os.WriteFile(filepath.Join(base, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a, clock := newTestAgent(t, `  nightly:
+    cron: "* * * * *"
+    stages:
+      - tasks: [{type: docker_volume_backup, repository: local, volume: data, image: "cairn:test", archive_name: test, stop_containers: [app]}]
+      - tasks: [{type: command, program: /bin/true}]
+`, instant("2026-01-01T00:00:00Z"))
+	if err := os.Mkdir(filepath.Join(a.selected.Directory, "repo"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store, err := history.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	observationCtx, stopObserving := context.WithTimeout(t.Context(), time.Minute)
+	defer stopObserving()
+	ctx, cancel := context.WithCancel(lifecycle.WithObserver(observationCtx, store.Observe))
+	output := &observedOutput{ctx: observationCtx, changed: make(chan struct{}, 1)}
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx, output, output) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("agent shutdown: %v", err)
+		}
+	}()
+	output.await(t, "agent: started")
+	clock.set(instant("2026-01-01T00:01:00Z"))
+	output.await(t, `workflow "nightly" failed`)
+	if !strings.Contains(output.text(), "restart container") {
+		t.Fatalf("missing cleanup diagnostics: %s", output.text())
+	}
+	runs, err := store.List()
+	if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Failure ||
+		runs[0].TaskCleanupFailures != 1 || runs[0].Tasks.Success != 1 || runs[0].Tasks.Skipped != 1 {
+		t.Fatalf("history: %+v %v", runs, err)
 	}
 }
 
