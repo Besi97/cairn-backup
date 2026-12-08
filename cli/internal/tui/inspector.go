@@ -117,6 +117,9 @@ func (m Model) taskDetail() string {
 	if t.Repository != "" {
 		detail += "\n\n" + m.repositoryInfo(t.Repository)
 	}
+	if t.Type == "docker_volume_backup" {
+		detail += "\n\n" + section("Docker helper", "Backs up the live volume, not a snapshot. Helper cleanup is part of the task; removal may fail or require manual recovery.")
+	}
 	return detail
 }
 

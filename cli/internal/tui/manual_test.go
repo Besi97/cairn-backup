@@ -142,6 +142,77 @@ func TestCleanupConfirmationAndInspector(t *testing.T) {
 	}
 }
 
+func TestDockerVolumePlanAndProgress(t *testing.T) {
+	m := manualModel(t)
+	m.selected.Workflows["alpha"] = config.Workflow{Stages: []config.Stage{
+		{Tasks: []config.Task{{Type: "docker_volume_backup", Repository: "repo", Volume: "app-data", Image: "cairn:test", ArchiveName: "daily"}}},
+		{Tasks: []config.Task{{Type: "compact", Repository: "repo"}}},
+	}}
+	plan, err := workflow.Prepare(m.selected, "alpha", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.prepared = &workflow.Manual{Plan: plan}
+	text := m.confirmation()
+	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Contains(text, "Finally cleanup") || strings.Contains(text, "secret-passphrase") {
+		t.Fatalf("unexpected cleanup or secret: %q", text)
+	}
+	for _, tc := range []struct {
+		event lifecycle.Event
+		want  string
+	}{
+		{lifecycle.Event{Kind: lifecycle.TaskStarted, Stage: 1, Task: 1, Operation: "docker_volume_backup"}, "Docker volume backup started"},
+		{lifecycle.Event{Kind: lifecycle.TaskFinished, Stage: 1, Task: 1, Operation: "docker_volume_backup", Outcome: lifecycle.Failure}, "Docker volume backup failure"},
+		{lifecycle.Event{Kind: lifecycle.TaskSkipped, Stage: 1, Task: 1, Operation: "docker_volume_backup", Outcome: lifecycle.Skipped}, "Docker volume backup skipped"},
+	} {
+		m.page = progressPage
+		m.runs.message = progressMessage(tc.event)
+		m.refresh()
+		if !strings.Contains(m.View().Content, tc.want) {
+			t.Fatalf("missing progress %q: %q", tc.want, m.View().Content)
+		}
+	}
+}
+
+func TestDockerVolumeExecutionProgress(t *testing.T) {
+	m := manualModel(t)
+	m.selected.Workflows["alpha"] = config.Workflow{Stages: []config.Stage{{Tasks: []config.Task{{
+		Type: "docker_volume_backup", Repository: "repo", Volume: "data", Image: "cairn:test", ArchiveName: "daily",
+	}}}}}
+	started, release := make(chan struct{}), make(chan struct{})
+	m.runs.run = func(ctx context.Context, manual workflow.Manual) (workflow.Result, error) {
+		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
+			if event.Kind == lifecycle.TaskStarted {
+				close(started)
+				<-release
+			}
+			return nil
+		})
+		// The uncoordinated executor rejects Docker tasks; no daemon is needed.
+		return (workflow.Executor{Stdout: io.Discard, Stderr: io.Discard}).Run(ctx, manual.Plan)
+	}
+	m, _ = press(m, 's', 0)
+	m, cmd := press(m, 'y', 0)
+	<-started
+	next, cmd := m.Update(cmd())
+	m = next.(Model)
+	if !strings.Contains(m.View().Content, "Docker volume backup started") {
+		t.Fatalf("missing task progress: %q", m.View().Content)
+	}
+	close(release)
+	<-m.runs.done
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if !strings.Contains(m.runs.message, "FAILED") {
+		t.Fatalf("missing failure: %q", m.runs.message)
+	}
+}
+
 func TestManualCleanupProblemKeepsOutcomeMessage(t *testing.T) {
 	for _, tc := range []struct {
 		outcome borg.Outcome

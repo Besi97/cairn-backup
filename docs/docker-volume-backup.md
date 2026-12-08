@@ -46,6 +46,12 @@ staging copy. **This is not a snapshot:** concurrent writes can produce
 inconsistent files or application data. Arrange application-level quiescence
 separately if consistency requires it.
 
+The TUI task inspector shows configured settings. The start confirmation shows
+the volume, repository, prepared image and archive. Progress identifies the
+volume task; helper cleanup is part of that task, not a separate `finally`
+task or progress event.
+Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
+
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
 atomically prevent deletion and recreation between inspection and creation.

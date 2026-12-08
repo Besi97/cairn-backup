@@ -121,8 +121,14 @@ func progressMessage(event lifecycle.Event) string {
 	case lifecycle.StageFinished, lifecycle.StageSkipped:
 		return fmt.Sprintf("RUNNING: stage %d %s.", event.Stage, config.DisplayText(string(event.Outcome)))
 	case lifecycle.TaskStarted:
+		if event.Operation == "docker_volume_backup" {
+			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup started (includes helper cleanup).", event.Stage, event.Task)
+		}
 		return fmt.Sprintf("RUNNING: stage %d task %d started.", event.Stage, event.Task)
 	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
+		if event.Operation == "docker_volume_backup" {
+			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
+		}
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 	case lifecycle.CleanupStarted:
 		if event.CleanupPhase == "finally" {
@@ -161,6 +167,11 @@ func (m Model) confirmation() string {
 					kind = "docker_exec (container " + config.DisplayText(task.Command.Container)
 				}
 				rows = append(rows, fmt.Sprintf("  %d. %s; timeout %s)", j+1, kind, task.Command.Timeout))
+			} else if task.Docker != nil {
+				rows = append(rows, fmt.Sprintf("  %d. docker_volume_backup → %s\nVolume: %s · Image: %s\n%s",
+					j+1, config.DisplayText(task.Repository), config.DisplayText(task.Docker.Volume),
+					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
+					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}
