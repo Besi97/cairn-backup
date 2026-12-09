@@ -166,6 +166,13 @@ func prepareTask(task config.Task, repository config.Repository, directory strin
 		prepared.Request.Access.Passphrase = repository.Passphrase
 		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, LocalRepository: local, StopContainers: append([]string(nil), task.StopContainers...), AutoStop: task.AutoStop,
 			Request: dockerhelper.Request{Args: prepared.Request.Args, Dir: "/cairn-volume", Access: prepared.Request.Access}}
+		if r := repository.DockerRemote; r != nil {
+			result.Docker.Remote = &dockerhelper.RemotePaths{IdentityFile: r.IdentityFile, KnownHostsFile: r.KnownHostsFile, PassphraseFile: r.PassphraseFile, KeysDir: r.KeysDir, SecurityDir: r.SecurityDir, CacheDir: r.CacheDir, UID: r.UID, GID: r.GID}
+			// Client credentials never enter the remote helper protocol.
+			result.Docker.Request.Access.Passphrase = nil
+			result.Docker.Request.Access.PassphraseFile = ""
+			result.Docker.Request.Access.IdentityFile = ""
+		}
 		result.Scope = "archive template: " + prepared.Archive + "; live Docker volume (not a snapshot)"
 	case "recovery_check":
 		repo, err := borg.PrepareRepository(borg.RepositoryOptions{Repository: repository.Location, PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile}, directory)

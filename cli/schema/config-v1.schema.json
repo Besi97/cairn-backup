@@ -77,12 +77,33 @@
           "$ref": "#/$defs/nonemptyString",
           "description": "Passphrase file, relative to the config directory; ~ and ~/ expand. Mutually exclusive with passphrase."
         },
+        "docker_remote": {
+          "type": "object",
+          "description": "Explicit paths and numeric identity on the trusted Docker daemon host for SSH volume backups.",
+          "additionalProperties": false,
+          "required": ["identity_file", "known_hosts_file", "passphrase_file", "keys_dir", "security_dir", "cache_dir", "uid", "gid"],
+          "properties": {
+            "identity_file": { "$ref": "#/$defs/daemonPath" },
+            "known_hosts_file": { "$ref": "#/$defs/daemonPath" },
+            "passphrase_file": { "$ref": "#/$defs/daemonPath" },
+            "keys_dir": { "$ref": "#/$defs/daemonPath" },
+            "security_dir": { "$ref": "#/$defs/daemonPath" },
+            "cache_dir": { "$ref": "#/$defs/daemonPath" },
+            "uid": { "type": "integer", "minimum": 0 },
+            "gid": { "type": "integer", "minimum": 0 }
+          }
+        },
         "identity_file": {
           "$ref": "#/$defs/nonemptyString",
           "description": "SSH identity file, relative to the config directory; ~ and ~/ expand. Only valid for SSH repositories."
         }
       },
       "not": { "required": ["passphrase", "passphrase_file"] }
+    },
+    "daemonPath": {
+      "type": "string",
+      "pattern": "^/[^,\u0000\r\n]*$",
+      "description": "Absolute Docker daemon-host path; no client-side expansion."
     },
     "workflow": {
       "type": "object",

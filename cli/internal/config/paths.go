@@ -64,6 +64,9 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 		if strings.ContainsRune(repo.Location, 0) {
 			return fail(append(fields, "location"), "repository location must not contain NUL")
 		}
+		if repo.DockerRemote != nil && !prepared.Access.SSH {
+			return fail(append(fields, "docker_remote"), "Docker remote paths require an SSH Borg repository")
+		}
 		if !prepared.Access.SSH {
 			value := strings.TrimPrefix(repo.Location, "file://")
 			resolved, err := localPath(value, config.Directory, home)

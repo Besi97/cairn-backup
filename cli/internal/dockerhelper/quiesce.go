@@ -74,7 +74,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			runErr = errors.New("auto stop and explicit stop targets are mutually exclusive")
 			return
 		}
-		if spec.IntentStore == nil || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+		if spec.IntentStore == nil || (spec.Remote == nil && os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1") {
 			runErr = errors.New("container stops require a locked workflow and trusted local Docker socket")
 			return
 		}
@@ -124,9 +124,15 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 	if host == "" {
 		host = "unix:///var/run/docker.sock"
 	}
-	if !strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+	if spec.Remote == nil && (!strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1") {
 		runErr = errors.New("container stops require a trusted local Docker socket")
 		return
+	}
+	dockerCommand := func(args ...string) *exec.Cmd {
+		if spec.Remote == nil {
+			args = append([]string{"--host", host}, args...)
+		}
+		return exec.Command("docker", args...)
 	}
 	record := helperintent.Record{Version: 1, HelperState: "not_created"}
 	var random [16]byte
@@ -141,7 +147,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			return
 		}
 		var out bytes.Buffer
-		cmd := exec.Command("docker", "--host", host, "inspect", "--format", "{{.Id}} {{.State.Running}}", target)
+		cmd := dockerCommand("inspect", "--format", "{{.Id}} {{.State.Running}}", target)
 		cmd.Stdout, cmd.Stderr = &out, diagnostics
 		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 			runErr = fmt.Errorf("inspect stop target: %w", runErr)
@@ -197,7 +203,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 				break
 			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout)
-			cmd := exec.Command("docker", "--host", host, "start", target.ID)
+			cmd := dockerCommand("start", target.ID)
 			cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
 			err := borg.RunOwnedProcess(cleanupCtx, cmd)
 			cancel()
@@ -238,7 +244,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		}
 		if spec.AutoStop {
 			var out bytes.Buffer
-			cmd := exec.Command("docker", "--host", host, "inspect", "--format", "{{.State.Running}} {{.State.Paused}}", target.ID)
+			cmd := dockerCommand("inspect", "--format", "{{.State.Running}} {{.State.Paused}}", target.ID)
 			cmd.Stdout, cmd.Stderr = &out, diagnostics
 			if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 				runErr = fmt.Errorf("recheck stop target: %w", runErr)
@@ -267,7 +273,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		if runErr = intent.WriteRecord(record); runErr != nil {
 			return
 		}
-		cmd := exec.Command("docker", "--host", host, "stop", target.ID)
+		cmd := dockerCommand("stop", target.ID)
 		cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
 		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 			runErr = errors.Join(fmt.Errorf("stop container %s: %w", target.ID, runErr), helperintent.ErrRecoveryRequired)

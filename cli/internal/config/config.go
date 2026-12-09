@@ -34,10 +34,23 @@ type Metrics struct {
 }
 
 type Repository struct {
-	Location       string  `json:"location"`
-	Passphrase     *string `json:"passphrase"`
-	PassphraseFile string  `json:"passphrase_file"`
-	IdentityFile   string  `json:"identity_file"`
+	Location       string        `json:"location"`
+	Passphrase     *string       `json:"passphrase"`
+	PassphraseFile string        `json:"passphrase_file"`
+	IdentityFile   string        `json:"identity_file"`
+	DockerRemote   *DockerRemote `json:"docker_remote"`
+}
+
+// DockerRemote paths are interpreted only on the selected Docker daemon host.
+type DockerRemote struct {
+	IdentityFile   string `json:"identity_file"`
+	KnownHostsFile string `json:"known_hosts_file"`
+	PassphraseFile string `json:"passphrase_file"`
+	KeysDir        string `json:"keys_dir"`
+	SecurityDir    string `json:"security_dir"`
+	CacheDir       string `json:"cache_dir"`
+	UID            int    `json:"uid"`
+	GID            int    `json:"gid"`
 }
 
 type Workflow struct {

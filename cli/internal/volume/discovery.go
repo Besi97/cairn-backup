@@ -52,15 +52,11 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 	if !validName.MatchString(name) {
 		return nil, errors.New("invalid Docker volume name")
 	}
-	host := os.Getenv("DOCKER_HOST")
-	if host == "" {
-		host = "unix:///var/run/docker.sock"
-	}
-	if !strings.HasPrefix(host, "unix:///") {
-		return nil, errors.New("Docker discovery requires a local Unix socket")
-	}
 	run := func(operation string, args ...string) ([]byte, error) {
-		cmd := exec.Command("docker", append([]string{"--host", host}, args...)...)
+		if host := os.Getenv("DOCKER_HOST"); host != "" && os.Getenv("DOCKER_CONTEXT") == "" {
+			args = append([]string{"--host", host}, args...)
+		}
+		cmd := exec.Command("docker", args...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		// Arbitrary daemon output may contain credentials; don't expose it.

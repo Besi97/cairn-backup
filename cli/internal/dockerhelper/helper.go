@@ -70,6 +70,12 @@ type Mount struct {
 	ReadOnly            bool
 }
 
+type RemotePaths struct {
+	IdentityFile, KnownHostsFile, PassphraseFile string
+	KeysDir, SecurityDir, CacheDir               string
+	UID, GID                                     int
+}
+
 // Spec contains only one selected backup. IntentStore must remain open until
 // Run returns; its marker is persisted before Docker is contacted.
 type Spec struct {
@@ -81,6 +87,7 @@ type Spec struct {
 	LocalRepository string
 	Request         Request
 	Mounts          []Mount
+	Remote          *RemotePaths
 	IntentStore     *helperintent.Store
 	intent          *helperintent.Intent
 	record          *helperintent.Record
@@ -99,7 +106,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	if spec.Request.Dir != "/cairn-volume" || len(spec.Request.Args) == 0 || spec.Request.Args[0] != "create" {
 		return failure, errors.New("invalid Docker helper backup")
 	}
-	if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+	if spec.Remote == nil && os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
 		return failure, errors.New("Docker helper requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths")
 	}
 	for _, key := range []string{"BORG_PASSPHRASE_FD", "BORG_PASSCOMMAND", "BORG_RSH", "BORG_KEY_FILE", "BORG_BASE_DIR", "SSH_AUTH_SOCK"} {
@@ -107,128 +114,165 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 			return failure, fmt.Errorf("Docker helper cannot inherit %s", key)
 		}
 	}
-	if value, present := os.LookupEnv("BORG_PASSPHRASE"); present && spec.Request.Access.Passphrase == nil && spec.Request.Access.PassphraseFile == "" {
-		spec.Request.Access.Passphrase = &value
-	}
-	if spec.Request.Access.SSH {
-		if spec.Request.Access.IdentityFile == "" {
-			return failure, errors.New("Docker helper SSH requires an explicit identity_file")
+	uid, gid := os.Geteuid(), os.Getegid()
+	if spec.Remote != nil {
+		r := spec.Remote
+		if !spec.Request.Access.SSH || spec.LocalRepository != "" || spec.Request.Access.Passphrase != nil || spec.Request.Access.PassphraseFile != "" || spec.Request.Access.IdentityFile != "" || r.UID < 0 || r.GID < 0 {
+			return failure, errors.New("remote Docker helper requires an SSH repository and daemon-host credentials")
 		}
-		home, err := os.UserHomeDir()
-		if err != nil || !filepath.IsAbs(home) {
-			return failure, errors.New("cannot resolve SSH known-hosts file")
-		}
-		for _, entry := range []struct{ source, target string }{
-			{spec.Request.Access.IdentityFile, "/cairn-credentials/identity"},
-			{filepath.Join(home, ".ssh", "known_hosts"), "/cairn-credentials/known_hosts"},
-			{"/etc/passwd", "/etc/passwd"},
+		uid, gid = r.UID, r.GID
+		for _, entry := range []struct {
+			source, target string
+			readOnly       bool
+		}{
+			{r.IdentityFile, "/cairn-credentials/identity", true},
+			{r.KnownHostsFile, "/cairn-credentials/known_hosts", true},
+			{r.PassphraseFile, "/cairn-credentials/passphrase", true},
+			{"/etc/passwd", "/etc/passwd", true},
+			{r.KeysDir, "/cairn-state/keys", true},
+			{r.SecurityDir, "/cairn-state/security", false},
+			{r.CacheDir, "/cairn-state/cache", false},
 		} {
-			path, err := filepath.EvalSymlinks(entry.source)
-			if err != nil {
-				return failure, fmt.Errorf("resolve SSH access file: %w", err)
+			if !filepath.IsAbs(entry.source) || strings.ContainsAny(entry.source, ",\x00\n\r") {
+				return failure, errors.New("remote Docker helper requires absolute daemon-host paths")
 			}
-			info, err := os.Stat(path)
-			if err != nil || !info.Mode().IsRegular() {
-				return failure, errors.New("SSH access file must be regular")
-			}
-			spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: true})
+			spec.Mounts = append(spec.Mounts, Mount{Source: entry.source, Destination: entry.target, ReadOnly: entry.readOnly})
 		}
 		spec.Request.Access.IdentityFile = "/cairn-credentials/identity"
 		spec.Request.Access.KnownHostsFile = "/cairn-credentials/known_hosts"
-	} else if spec.Request.Access.IdentityFile != "" {
-		return failure, errors.New("identity file requires SSH support")
-	}
-	if spec.Request.Access.Passphrase != nil && spec.Request.Access.PassphraseFile != "" {
-		return failure, errors.New("passphrase and passphrase file are mutually exclusive")
-	}
-	if spec.LocalRepository != "" {
-		if !filepath.IsAbs(spec.LocalRepository) {
-			return failure, errors.New("local repository must be absolute")
-		}
-		resolved, err := filepath.EvalSymlinks(spec.LocalRepository)
-		if err != nil {
-			return failure, fmt.Errorf("resolve local repository: %w", err)
-		}
-		info, err := os.Stat(resolved)
-		if err != nil || !info.IsDir() {
-			return failure, errors.New("local repository must be a directory")
-		}
-		for _, mount := range spec.Mounts {
-			if mount.Destination == spec.LocalRepository || strings.HasPrefix(mount.Destination, spec.LocalRepository+"/") {
-				return failure, errors.New("reserved helper repository mount")
-			}
-		}
-		spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
-			Source: resolved, Destination: spec.LocalRepository,
-		})
-	}
-	if path := spec.Request.Access.PassphraseFile; path != "" {
-		if !filepath.IsAbs(path) {
-			return failure, errors.New("passphrase file must be absolute")
-		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return failure, fmt.Errorf("resolve passphrase file: %w", err)
-		}
-		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() {
-			return failure, errors.New("passphrase file must be a regular file")
-		}
-		spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
-			Source: resolved, Destination: "/cairn-credentials/passphrase", ReadOnly: true,
-		})
 		spec.Request.Access.PassphraseFile = "/cairn-credentials/passphrase"
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || !filepath.IsAbs(home) {
-		return failure, errors.New("cannot resolve Borg client state")
-	}
-	configHome := os.Getenv("XDG_CONFIG_HOME")
-	if !filepath.IsAbs(configHome) {
-		configHome = filepath.Join(home, ".config")
-	}
-	cacheHome := os.Getenv("XDG_CACHE_HOME")
-	if !filepath.IsAbs(cacheHome) {
-		cacheHome = filepath.Join(home, ".cache")
-	}
-	// Borg records a username using Python's getpass.getuser. The host UID may
-	// not exist in the image's passwd database, even for a local repository.
-	spec.Request.Env = map[string]string{"USER": "cairn-uid-" + strconv.Itoa(os.Geteuid())}
-	for _, entry := range []struct{ key, fallback, target string }{
-		{"BORG_KEYS_DIR", filepath.Join(configHome, "borg", "keys"), "/cairn-state/keys"},
-		{"BORG_SECURITY_DIR", filepath.Join(configHome, "borg", "security"), "/cairn-state/security"},
-		{"BORG_CACHE_DIR", filepath.Join(cacheHome, "borg"), "/cairn-state/cache"},
-	} {
-		path := os.Getenv(entry.key)
-		if path == "" {
-			path = entry.fallback
+		spec.Request.Env = map[string]string{"USER": "cairn-uid-" + strconv.Itoa(uid), "BORG_KEYS_DIR": "/cairn-state/keys", "BORG_SECURITY_DIR": "/cairn-state/security", "BORG_CACHE_DIR": "/cairn-state/cache"}
+	} else {
+		if value, present := os.LookupEnv("BORG_PASSPHRASE"); present && spec.Request.Access.Passphrase == nil && spec.Request.Access.PassphraseFile == "" {
+			spec.Request.Access.Passphrase = &value
 		}
-		if !filepath.IsAbs(path) {
-			return failure, fmt.Errorf("%s must be absolute", entry.key)
+		if spec.Request.Access.SSH {
+			if spec.Request.Access.IdentityFile == "" {
+				return failure, errors.New("Docker helper SSH requires an explicit identity_file")
+			}
+			home, err := os.UserHomeDir()
+			if err != nil || !filepath.IsAbs(home) {
+				return failure, errors.New("cannot resolve SSH known-hosts file")
+			}
+			for _, entry := range []struct{ source, target string }{
+				{spec.Request.Access.IdentityFile, "/cairn-credentials/identity"},
+				{filepath.Join(home, ".ssh", "known_hosts"), "/cairn-credentials/known_hosts"},
+				{"/etc/passwd", "/etc/passwd"},
+			} {
+				path, err := filepath.EvalSymlinks(entry.source)
+				if err != nil {
+					return failure, fmt.Errorf("resolve SSH access file: %w", err)
+				}
+				info, err := os.Stat(path)
+				if err != nil || !info.Mode().IsRegular() {
+					return failure, errors.New("SSH access file must be regular")
+				}
+				spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: true})
+			}
+			spec.Request.Access.IdentityFile = "/cairn-credentials/identity"
+			spec.Request.Access.KnownHostsFile = "/cairn-credentials/known_hosts"
+		} else if spec.Request.Access.IdentityFile != "" {
+			return failure, errors.New("identity file requires SSH support")
 		}
-		if err := os.MkdirAll(path, 0700); err != nil {
-			return failure, fmt.Errorf("prepare Borg client state: %w", err)
+		if spec.Request.Access.Passphrase != nil && spec.Request.Access.PassphraseFile != "" {
+			return failure, errors.New("passphrase and passphrase file are mutually exclusive")
 		}
-		path, err = filepath.EvalSymlinks(path)
-		if err != nil {
-			return failure, err
+		if spec.LocalRepository != "" {
+			if !filepath.IsAbs(spec.LocalRepository) {
+				return failure, errors.New("local repository must be absolute")
+			}
+			resolved, err := filepath.EvalSymlinks(spec.LocalRepository)
+			if err != nil {
+				return failure, fmt.Errorf("resolve local repository: %w", err)
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || !info.IsDir() {
+				return failure, errors.New("local repository must be a directory")
+			}
+			for _, mount := range spec.Mounts {
+				if mount.Destination == spec.LocalRepository || strings.HasPrefix(mount.Destination, spec.LocalRepository+"/") {
+					return failure, errors.New("reserved helper repository mount")
+				}
+			}
+			spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
+				Source: resolved, Destination: spec.LocalRepository,
+			})
 		}
-		spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: entry.key == "BORG_KEYS_DIR"})
-		spec.Request.Env[entry.key] = entry.target
+		if path := spec.Request.Access.PassphraseFile; path != "" {
+			if !filepath.IsAbs(path) {
+				return failure, errors.New("passphrase file must be absolute")
+			}
+			resolved, err := filepath.EvalSymlinks(path)
+			if err != nil {
+				return failure, fmt.Errorf("resolve passphrase file: %w", err)
+			}
+			info, err := os.Stat(resolved)
+			if err != nil || !info.Mode().IsRegular() {
+				return failure, errors.New("passphrase file must be a regular file")
+			}
+			spec.Mounts = append(append([]Mount(nil), spec.Mounts...), Mount{
+				Source: resolved, Destination: "/cairn-credentials/passphrase", ReadOnly: true,
+			})
+			spec.Request.Access.PassphraseFile = "/cairn-credentials/passphrase"
+		}
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return failure, errors.New("cannot resolve Borg client state")
+		}
+		configHome := os.Getenv("XDG_CONFIG_HOME")
+		if !filepath.IsAbs(configHome) {
+			configHome = filepath.Join(home, ".config")
+		}
+		cacheHome := os.Getenv("XDG_CACHE_HOME")
+		if !filepath.IsAbs(cacheHome) {
+			cacheHome = filepath.Join(home, ".cache")
+		}
+		// Borg records a username using Python's getpass.getuser. The host UID may
+		// not exist in the image's passwd database, even for a local repository.
+		spec.Request.Env = map[string]string{"USER": "cairn-uid-" + strconv.Itoa(os.Geteuid())}
+		for _, entry := range []struct{ key, fallback, target string }{
+			{"BORG_KEYS_DIR", filepath.Join(configHome, "borg", "keys"), "/cairn-state/keys"},
+			{"BORG_SECURITY_DIR", filepath.Join(configHome, "borg", "security"), "/cairn-state/security"},
+			{"BORG_CACHE_DIR", filepath.Join(cacheHome, "borg"), "/cairn-state/cache"},
+		} {
+			path := os.Getenv(entry.key)
+			if path == "" {
+				path = entry.fallback
+			}
+			if !filepath.IsAbs(path) {
+				return failure, fmt.Errorf("%s must be absolute", entry.key)
+			}
+			if err := os.MkdirAll(path, 0700); err != nil {
+				return failure, fmt.Errorf("prepare Borg client state: %w", err)
+			}
+			path, err = filepath.EvalSymlinks(path)
+			if err != nil {
+				return failure, err
+			}
+			spec.Mounts = append(spec.Mounts, Mount{Source: path, Destination: entry.target, ReadOnly: entry.key == "BORG_KEYS_DIR"})
+			spec.Request.Env[entry.key] = entry.target
+		}
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
 		host = "unix:///var/run/docker.sock"
 	}
-	if !strings.HasPrefix(host, "unix:///") {
+	if spec.Remote == nil && !strings.HasPrefix(host, "unix:///") {
 		return failure, errors.New("Docker helper requires a local Unix socket")
 	}
 	payload, err := json.Marshal(spec.Request)
 	if err != nil || len(payload) > 1024*1024 {
 		return failure, errors.New("invalid Docker helper request")
 	}
-	args := []string{"--host", host, "create", "--interactive", "--user",
-		strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())}
+	prefix := []string(nil)
+	if spec.Remote == nil {
+		prefix = []string{"--host", host}
+	}
+	dockerCommand := func(args ...string) *exec.Cmd {
+		return exec.Command("docker", append(append([]string(nil), prefix...), args...)...)
+	}
+	args := append(append([]string(nil), prefix...), "create", "--interactive", "--user",
+		strconv.Itoa(uid)+":"+strconv.Itoa(gid))
 	for _, mount := range spec.Mounts {
 		if !strings.HasPrefix(mount.Source, "/") || !strings.HasPrefix(mount.Destination, "/") ||
 			strings.ContainsAny(mount.Source+mount.Destination, ",\x00\n") {
@@ -265,7 +309,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		return intent.Clear()
 	}
 	// Docker's volume mount would silently create a missing named volume.
-	inspect := exec.Command("docker", "--host", host, "volume", "inspect", spec.Volume)
+	inspect := dockerCommand("volume", "inspect", spec.Volume)
 	inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
 		clearErr := clear()
@@ -294,7 +338,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		}
 		return failure, err
 	}
-	start := exec.Command("docker", "--host", host, "start", "--attach", "--interactive", name)
+	start := dockerCommand("start", "--attach", "--interactive", name)
 	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, diagnostics
 	runErr := borg.RunOwnedProcess(ctx, start)
 	interrupted := ctx.Err() != nil && borg.IsCancellation(runErr)
@@ -302,7 +346,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	var status bytes.Buffer
-	inspectState := exec.Command("docker", "--host", host, "inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
+	inspectState := dockerCommand("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
 	inspectState.Stdout, inspectState.Stderr = &status, diagnostics
 	statusErr := borg.RunOwnedProcess(cleanupCtx, inspectState)
 	fields := strings.Fields(status.String())
@@ -312,7 +356,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	} else if statusErr == nil {
 		statusErr = errors.New("Docker helper did not report a completed state")
 	}
-	remove := exec.Command("docker", "--host", host, "rm", "--force", name)
+	remove := dockerCommand("rm", "--force", name)
 	remove.Stdout, remove.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
 		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
