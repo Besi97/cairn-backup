@@ -60,6 +60,15 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 	if err := spec.validateSource(); err != nil {
 		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
 	}
+	if spec.BindSource != "" {
+		if err := checkRecursiveReadOnly(ctx); err != nil {
+			outcome := borg.Failure
+			if borg.IsCancellation(err) {
+				outcome = borg.Interrupted
+			}
+			return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
+		}
+	}
 	consumers := make(map[string]volume.Consumer)
 	report := func(kind string, rows []volume.Consumer) {
 		if kind == "paused" {

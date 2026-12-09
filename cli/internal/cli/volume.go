@@ -44,7 +44,7 @@ func newVolumeCommand() *cobra.Command {
 			return nil
 		},
 	}
-	consumers.Flags().StringVar(&bindSource, "bind-source", "", "Absolute bind-source directory")
+	consumers.Flags().StringVar(&bindSource, "bind-source", "", "Absolute bind-source directory (backups require Docker 25+, API 1.44+, Linux daemon 5.12+)")
 	cmd.AddCommand(consumers)
 	return cmd
 }

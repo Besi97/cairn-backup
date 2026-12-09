@@ -268,6 +268,9 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	selector := "volume"
 	if bind {
 		source = filepath.Join(base, `source"quoted`)
+		if nestedSource := os.Getenv("CAIRN_DOCKER_TEST_NESTED_SOURCE"); nestedSource != "" {
+			source = nestedSource
+		}
 		if err := os.MkdirAll(filepath.Join(source, "nested"), 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -291,7 +294,7 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	for _, name := range []string{app, worker, stopped} {
 		mountPath := source
 		if bind && name == app {
-			mountPath = base // Parent source overlaps the selected directory.
+			mountPath = filepath.Dir(source) // Parent source overlaps the selected directory.
 		}
 		if bind && name == worker {
 			mountPath = filepath.Join(source, "nested") // Child source overlaps too.
@@ -423,6 +426,12 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	expected := "/data/link\n/data/payload\n"
 	if bind {
 		expected += "/data/nested\n"
+		if os.Getenv("CAIRN_DOCKER_TEST_NESTED_SOURCE") != "" {
+			expected += "/data/nested/payload\n"
+			if got := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "cat", "/data/nested/payload"); got != "nested mount contents\n" {
+				t.Fatalf("nested mounted contents not restored: %q", got)
+			}
+		}
 	}
 	paths := strings.Fields(listing)
 	sort.Strings(paths)
@@ -458,9 +467,10 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	}
 	for _, locked := range lockedRuns {
 		lockName := "cairn-196-lock-" + suffix + "-" + locked.archive
+		releasePath := filepath.Join(repo, "release-"+locked.archive)
 		docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
 			"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
-			image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 240")
+			image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; while [ ! -e \"$1\" ]; do sleep 0.1; done", "sh", "/repo/"+filepath.Base(releasePath))
 		t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
 		lockReady := false
 		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
@@ -517,8 +527,11 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 			if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
 				continue
 			}
-			top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "pid,args").CombinedOutput()
-			lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
+			// Read the helper's own procfs: docker top depends on host cgroup
+			// accounting that is not available in every nested test daemon.
+			top, err := exec.CommandContext(ctx, "docker", "exec", record.Helper, "python3", "-c",
+				"import glob; print('\\n'.join(open(p, 'rb').read().replace(b'\\0', b' ').decode(errors='replace') for p in glob.glob('/proc/[0-9]*/cmdline')))").CombinedOutput()
+			lastObservation = fmt.Sprintf("intent: %s; helper processes: %s (%v)", raw, top, err)
 			if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
 				continue
 			}
@@ -541,8 +554,20 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 				if !found {
 					t.Fatalf("helper source is not the selected read-only bind: %s", mounts)
 				}
+				flags := strings.TrimSpace(docker("inspect", "--format", `{{range .HostConfig.Mounts}}{{if eq .Target "/cairn-volume"}}{{.BindOptions.ReadOnlyForceRecursive}} {{.BindOptions.Propagation}}{{end}}{{end}}`, helper))
+				if flags != "true rprivate" {
+					t.Fatalf("helper did not require recursive read-only: %q", flags)
+				}
 				if output, err := exec.CommandContext(ctx, "docker", "exec", helper, "touch", "/cairn-volume/write-probe").CombinedOutput(); err == nil || !strings.Contains(string(output), "Read-only file system") {
 					t.Fatalf("helper write probe did not fail read-only: %v %s", err, output)
+				}
+				if os.Getenv("CAIRN_DOCKER_TEST_NESTED_SOURCE") != "" {
+					if got := docker("exec", helper, "cat", "/cairn-volume/nested/payload"); got != "nested mount contents\n" {
+						t.Fatalf("nested mount excluded from helper: %q", got)
+					}
+					if output, err := exec.CommandContext(ctx, "docker", "exec", helper, "touch", "/cairn-volume/nested/write-probe").CombinedOutput(); err == nil || !strings.Contains(string(output), "Read-only file system") {
+						t.Fatalf("nested mount write did not fail read-only: %v %s", err, output)
+					}
 				}
 			}
 			for _, name := range []string{app, worker, stopped} {
@@ -569,7 +594,12 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 			wantCode = 130
 		} else {
 			// Release Borg only after observing all explicit targets stopped.
-			docker("rm", "-f", lockName)
+			if err := os.WriteFile(releasePath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if code := strings.TrimSpace(docker("wait", lockName)); code != "0" {
+				t.Fatalf("Borg lock holder exit = %s", code)
+			}
 		}
 		code := <-done
 		finished = true
@@ -586,8 +616,14 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 			}
 		}
 		if locked.cancel {
-			docker("rm", "-f", lockName)
+			if err := os.WriteFile(releasePath, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if code := strings.TrimSpace(docker("wait", lockName)); code != "0" {
+				t.Fatalf("Borg lock holder exit = %s", code)
+			}
 		}
+		docker("rm", lockName)
 	}
 
 	// Inject a Docker CLI failure for one restart; this is not a daemon-side

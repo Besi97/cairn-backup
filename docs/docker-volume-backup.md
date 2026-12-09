@@ -57,10 +57,14 @@ read-only mounts. Consumers observed paused during discovery or the final
 recheck are reported and skipped; the backup continues. The default is not to
 stop any containers.
 
-For bind sources, Docker's default read-only setting is only best-effort for
-nested mounts. Docker versions before 25 (API 1.44), or Linux kernels before
-5.12, can leave submounts writable. Cairn does not force recursive read-only
-mounts; do not rely on the root mount's read-only flag to protect submounts.
+Bind backups require Docker CLI and Engine 25+, API 1.44+, and a Linux daemon
+kernel 5.12+. Cairn checks the selected daemon before discovery or stops and
+rejects unsupported or unverifiable versions (including an older
+`DOCKER_API_VERSION` override). Read-only bind mounts in these helpers use
+`bind-recursive=readonly,bind-propagation=rprivate`: existing submounts are
+included read-only, never silently writable or omitted. Docker/runtime rejection
+fails the task with normal cleanup; version checks cannot prove runtime support.
+Named-volume tasks retain their existing compatibility and mount behavior.
 Names are resolved once to Docker IDs. Cairn skips containers observed stopped
 and attempts to restart only those whose stop request succeeded. Restart
 and helper removal are task cleanup, even after failure or cancellation; a

@@ -72,6 +72,7 @@ func TestBindMountArgument(t *testing.T) {
 		{Source: `/srv/quo"ted`, Destination: `/cairn-volume`, ReadOnly: true},
 		{Source: `/srv/repo`, Destination: `/srv/re"po`},
 		{Source: `/srv/keys"`, Destination: `/state/keys`, ReadOnly: true},
+		{Source: `/srv/source"`, Destination: `/cairn-volume`, ReadOnly: true, RecursiveReadOnly: true},
 	} {
 		arg, err := mount.Argument()
 		if err != nil {
@@ -81,6 +82,10 @@ func TestBindMountArgument(t *testing.T) {
 		if err != nil || len(fields) < 3 || fields[1] != "src="+mount.Source || fields[2] != "dst="+mount.Destination {
 			t.Fatalf("mount CSV did not round trip: %q %v %v", arg, fields, err)
 		}
+		if strings.Contains(arg, "bind-recursive=readonly") != mount.RecursiveReadOnly ||
+			strings.Contains(arg, "bind-propagation=rprivate") != mount.RecursiveReadOnly {
+			t.Fatalf("wrong recursive read-only mount flags: %s", arg)
+		}
 	}
 	for _, mount := range []Mount{
 		{Source: "relative", Destination: "/data"},
@@ -89,6 +94,7 @@ func TestBindMountArgument(t *testing.T) {
 		{Source: "/a\nb", Destination: "/data"},
 		{Source: "/a", Destination: "/b\rc"},
 		{Source: "/a,b", Destination: "/data"},
+		{Source: "/a", Destination: "/data", RecursiveReadOnly: true},
 	} {
 		if _, err := mount.Argument(); err == nil {
 			t.Fatalf("invalid mount accepted: %+v", mount)

@@ -70,6 +70,7 @@ func RunInside(ctx context.Context, input io.Reader, diagnostics io.Writer) int 
 type Mount struct {
 	Source, Destination string
 	ReadOnly            bool
+	RecursiveReadOnly   bool
 }
 
 // Argument encodes whole CSV fields, including their keys. Shell quoting is
@@ -82,6 +83,12 @@ func (m Mount) Argument() (string, error) {
 	fields := []string{"type=bind", "src=" + m.Source, "dst=" + m.Destination}
 	if m.ReadOnly {
 		fields = append(fields, "readonly")
+	}
+	if m.RecursiveReadOnly {
+		if !m.ReadOnly {
+			return "", errors.New("recursive read-only requires a read-only bind mount")
+		}
+		fields = append(fields, "bind-recursive=readonly", "bind-propagation=rprivate")
 	}
 	var out bytes.Buffer
 	writer := csv.NewWriter(&out)
@@ -283,6 +290,9 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	args := []string{"--host", host, "create", "--interactive", "--user",
 		strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())}
 	for _, mount := range spec.Mounts {
+		if spec.BindSource != "" && mount.ReadOnly {
+			mount.RecursiveReadOnly = true
+		}
 		value, err := mount.Argument()
 		if err != nil {
 			return failure, err
