@@ -6,8 +6,14 @@ umask 077
 base=$(mktemp -d "${RUNNER_TEMP:-/tmp}/cairn-remote.XXXXXXXX")
 chmod 755 "$base"
 cleanup() {
+  status=$?
+  if (( status != 0 )); then
+    for log in "$base"/sshd-*.log; do
+      if [[ -f $log ]]; then sudo cat "$log"; fi
+    done
+  fi
   for pidfile in "$base"/sshd-*.pid; do
-    if [[ -f $pidfile ]]; then sudo kill "$(cat "$pidfile")" || true; fi
+    if [[ -f $pidfile ]]; then sudo kill "$(sudo cat "$pidfile")" || true; fi
   done
   rm -rf "$base"
 }
@@ -40,7 +46,7 @@ StrictModes no
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-UsePAM no
+UsePAM yes
 AllowUsers $user
 LogLevel ERROR
 EOF
