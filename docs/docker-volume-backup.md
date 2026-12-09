@@ -56,6 +56,11 @@ running, unpaused consumers of the selected source at execution time, including
 read-only mounts. Consumers observed paused during discovery or the final
 recheck are reported and skipped; the backup continues. The default is not to
 stop any containers.
+
+For bind sources, Docker's default read-only setting is only best-effort for
+nested mounts. Docker versions before 25 (API 1.44), or Linux kernels before
+5.12, can leave submounts writable. Cairn does not force recursive read-only
+mounts; do not rely on the root mount's read-only flag to protect submounts.
 Names are resolved once to Docker IDs. Cairn skips containers observed stopped
 and attempts to restart only those whose stop request succeeded. Restart
 and helper removal are task cleanup, even after failure or cancellation; a

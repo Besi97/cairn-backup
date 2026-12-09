@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 )
@@ -266,11 +267,17 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	sourceMount := func(path string) string { return "type=volume,src=" + path + ",dst=/data" }
 	selector := "volume"
 	if bind {
-		source = filepath.Join(base, "source")
+		source = filepath.Join(base, `source"quoted`)
 		if err := os.MkdirAll(filepath.Join(source, "nested"), 0755); err != nil {
 			t.Fatal(err)
 		}
-		sourceMount = func(path string) string { return "type=bind,src=" + path + ",dst=/data" }
+		sourceMount = func(path string) string {
+			value, err := (dockerhelper.Mount{Source: path, Destination: "/data"}).Argument()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return value
+		}
 		selector = "bind_source"
 	} else {
 		docker("volume", "create", source)
@@ -324,17 +331,30 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
-	repo := filepath.Join(base, "repo")
+	repoName, passphraseName := "repo", "passphrase"
+	if bind {
+		repoName, passphraseName = `repo"quoted`, `passphrase"quoted`
+		t.Setenv("BORG_KEYS_DIR", filepath.Join(base, `keys"quoted`))
+		t.Setenv("BORG_SECURITY_DIR", filepath.Join(base, `security"quoted`))
+		t.Setenv("BORG_CACHE_DIR", filepath.Join(base, `cache"quoted`))
+	}
+	repo := filepath.Join(base, repoName)
 	if err := os.Mkdir(repo, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(base, "passphrase"), []byte("test secret\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(base, passphraseName), []byte("test secret\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	uid := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
-	mount := "type=bind,src=" + repo + ",dst=/repo"
+	mount, err := (dockerhelper.Mount{Source: repo, Destination: "/repo"}).Argument()
+	if err != nil {
+		t.Fatal(err)
+	}
 	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image, "init", "--encryption=repokey", "/repo")
 	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, %s: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", selector, source, image, app, worker, stopped)
+	if bind {
+		config = strings.Replace(config, "location: ./repo, passphrase_file: ./passphrase", fmt.Sprintf("location: %q, passphrase_file: %q", repo, filepath.Join(base, passphraseName)), 1)
+	}
 	path := filepath.Join(base, "config.yaml")
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
@@ -355,7 +375,7 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 		stdout.Reset()
 		stderr.Reset()
 	}
-	missing := strings.Replace(config, source, source+"-missing", 1)
+	missing := strings.Replace(config, fmt.Sprintf("%q", source), fmt.Sprintf("%q", source+"-missing"), 1)
 	if err := os.WriteFile(path, []byte(missing), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -371,17 +391,8 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 		if _, err := os.Stat(source + "-missing"); !os.IsNotExist(err) {
 			t.Fatalf("missing bind source was created: %v", err)
 		}
-		// Verify explicit stopping succeeds before exercising auto-stop.
-		explicit := strings.Replace(config, "archive_name: test", "archive_name: explicit", 1)
-		if err := os.WriteFile(path, []byte(explicit), 0600); err != nil {
-			t.Fatal(err)
-		}
-		stdout.Reset()
-		stderr.Reset()
-		if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code != 0 {
-			t.Fatalf("explicit bind backup exit %d: %s", code, &stderr)
-		}
 	}
+	explicitConfig := config
 	// Exercise auto-stop with both read-write and read-only consumers.
 	config = strings.Replace(config, fmt.Sprintf("stop_containers: [%q, %q, %q]", app, worker, stopped), "auto_stop: true", 1)
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
@@ -435,130 +446,149 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 			t.Fatalf("after failed backup: %s running = %s, want %s", tc.name, got, tc.state)
 		}
 	}
-	// Hold a real Borg repository lock so the real helper remains active while
-	// we inspect the stopped targets and cancel its waiting Borg process.
-	lockName := "cairn-196-lock-" + suffix
-	docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
-		"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
-		image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 240")
-	t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
-	lockReady := false
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		if strings.Contains(docker("logs", lockName), "LOCKED") {
-			lockReady = true
-			break
-		}
+	// Hold Borg while observing stops: finish the explicit run normally, then
+	// cancel auto-stop to exercise both cleanup paths.
+	type lockedBackup struct {
+		config, archive string
+		cancel          bool
 	}
-	if !lockReady {
-		t.Fatal("Borg lock holder did not become ready")
+	lockedRuns := []lockedBackup{{config, "cancel-test", true}}
+	if bind {
+		lockedRuns = append([]lockedBackup{{explicitConfig, "explicit", false}}, lockedRuns...)
 	}
-	cancelConfig := strings.Replace(config, "archive_name: test", "archive_name: cancel-test, lock_wait: 180", 1)
-	if err := os.WriteFile(path, []byte(cancelConfig), 0600); err != nil {
-		t.Fatal(err)
-	}
-	cancelCtx, cancelRun := context.WithCancelCause(ctx)
-	defer cancelRun(nil)
-	stdout.Reset()
-	stderr.Reset()
-	done := make(chan int, 1)
-	go func() {
-		done <- Run(cancelCtx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
-	}()
-	finished := false
-	defer func() {
-		if !finished {
-			cancelRun(nil)
-			<-done
-		}
-	}()
-	var helper string
-	var lastObservation string
-	observed := false
-	// Docker's default stop grace period can consume ten seconds per target.
-	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
-		select {
-		case code := <-done:
-			finished = true
-			t.Fatalf("workflow exited before running helper was observed: code=%d stderr=%s", code, &stderr)
-		default:
-		}
-		markers, _ := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
-		if len(markers) != 1 {
-			lastObservation = fmt.Sprintf("intent markers: %d", len(markers))
-			continue
-		}
-		raw, err := os.ReadFile(markers[0])
-		if err != nil {
-			continue
-		}
-		var record struct {
-			Helper string `json:"helper"`
-		}
-		if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
-			continue
-		}
-		top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "pid,args").CombinedOutput()
-		lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
-		if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
-			continue
-		}
-		helper = record.Helper
-		if bind {
-			mounts := docker("inspect", "--format", "{{json .Mounts}}", helper)
-			var entries []struct {
-				Type, Source, Destination string
-				RW                        bool
+	for _, locked := range lockedRuns {
+		lockName := "cairn-196-lock-" + suffix + "-" + locked.archive
+		docker("run", "-d", "--name", lockName, "--user", uid, "--env", "HOME=/tmp",
+			"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg",
+			image, "with-lock", "/repo", "sh", "-c", "echo LOCKED; exec sleep 240")
+		t.Cleanup(func() { exec.Command("docker", "rm", "-f", lockName).Run() })
+		lockReady := false
+		for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			if strings.Contains(docker("logs", lockName), "LOCKED") {
+				lockReady = true
+				break
 			}
-			if err := json.Unmarshal([]byte(mounts), &entries); err != nil {
-				t.Fatal(err)
+		}
+		if !lockReady {
+			t.Fatal("Borg lock holder did not become ready")
+		}
+		lockedConfig := strings.Replace(locked.config, "archive_name: test", "archive_name: "+locked.archive+", lock_wait: 180", 1)
+		if err := os.WriteFile(path, []byte(lockedConfig), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cancelCtx, cancelRun := context.WithCancelCause(ctx)
+		defer cancelRun(nil)
+		stdout.Reset()
+		stderr.Reset()
+		done := make(chan int, 1)
+		go func() {
+			done <- Run(cancelCtx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
+		}()
+		finished := false
+		defer func() {
+			if !finished {
+				cancelRun(nil)
+				<-done
 			}
-			found := false
-			for _, entry := range entries {
-				if entry.Destination == "/cairn-volume" {
-					found = entry.Type == "bind" && entry.Source == source && !entry.RW
+		}()
+		var helper string
+		var lastObservation string
+		observed := false
+		// Docker's default stop grace period can consume ten seconds per target.
+		for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+			select {
+			case code := <-done:
+				finished = true
+				t.Fatalf("workflow exited before running helper was observed: code=%d stderr=%s", code, &stderr)
+			default:
+			}
+			markers, _ := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+			if len(markers) != 1 {
+				lastObservation = fmt.Sprintf("intent markers: %d", len(markers))
+				continue
+			}
+			raw, err := os.ReadFile(markers[0])
+			if err != nil {
+				continue
+			}
+			var record struct {
+				Helper string `json:"helper"`
+			}
+			if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
+				continue
+			}
+			top, err := exec.CommandContext(ctx, "docker", "top", record.Helper, "-eo", "pid,args").CombinedOutput()
+			lastObservation = fmt.Sprintf("intent: %s; docker top: %s (%v)", raw, top, err)
+			if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
+				continue
+			}
+			helper = record.Helper
+			if bind {
+				mounts := docker("inspect", "--format", "{{json .Mounts}}", helper)
+				var entries []struct {
+					Type, Source, Destination string
+					RW                        bool
+				}
+				if err := json.Unmarshal([]byte(mounts), &entries); err != nil {
+					t.Fatal(err)
+				}
+				found := false
+				for _, entry := range entries {
+					if entry.Destination == "/cairn-volume" {
+						found = entry.Type == "bind" && entry.Source == source && !entry.RW
+					}
+				}
+				if !found {
+					t.Fatalf("helper source is not the selected read-only bind: %s", mounts)
+				}
+				if output, err := exec.CommandContext(ctx, "docker", "exec", helper, "touch", "/cairn-volume/write-probe").CombinedOutput(); err == nil || !strings.Contains(string(output), "Read-only file system") {
+					t.Fatalf("helper write probe did not fail read-only: %v %s", err, output)
 				}
 			}
-			if !found {
-				t.Fatalf("helper source is not the selected read-only bind: %s", mounts)
+			for _, name := range []string{app, worker, stopped} {
+				if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
+					t.Fatalf("while Borg is running: %s running = %s, want false", name, got)
+				}
 			}
-			if output, err := exec.CommandContext(ctx, "docker", "exec", helper, "touch", "/cairn-volume/write-probe").CombinedOutput(); err == nil || !strings.Contains(string(output), "Read-only file system") {
-				t.Fatalf("helper write probe did not fail read-only: %v %s", err, output)
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", unrelated)); got != "true" {
+				t.Fatalf("unrelated container running = %s, want true", got)
 			}
+			assertPaused()
+			observed = true
+			break
 		}
-		for _, name := range []string{app, worker, stopped} {
-			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
-				t.Fatalf("while Borg is running: %s running = %s, want false", name, got)
-			}
+		if !observed {
+			cancelRun(nil)
+			code := <-done
+			finished = true
+			t.Fatalf("did not observe a running Borg create in the Docker helper: %s; exit=%d stderr=%s", lastObservation, code, &stderr)
 		}
-		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", unrelated)); got != "true" {
-			t.Fatalf("unrelated container running = %s, want true", got)
+		wantCode := 0
+		if locked.cancel {
+			cancelRun(cancellation.Signal(syscall.SIGINT))
+			wantCode = 130
+		} else {
+			// Release Borg only after observing all explicit targets stopped.
+			docker("rm", "-f", lockName)
 		}
-		assertPaused()
-		observed = true
-		break
-	}
-	if !observed {
-		cancelRun(nil)
 		code := <-done
 		finished = true
-		t.Fatalf("did not observe a running Borg create in the Docker helper: %s; exit=%d stderr=%s", lastObservation, code, &stderr)
-	}
-	cancelRun(cancellation.Signal(syscall.SIGINT))
-	code := <-done
-	finished = true
-	if code != 130 {
-		t.Fatalf("cancelled helper: code=%d stderr=%s", code, &stderr)
-	}
-	assertPaused()
-	if out := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+helper+"$", "--format", "{{.Names}}")); out != "" {
-		t.Fatalf("helper still exists after cancellation: %s", out)
-	}
-	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
-		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
-			t.Fatalf("after cancellation: %s running = %s, want %s", tc.name, got, tc.state)
+		if code != wantCode {
+			t.Fatalf("%s helper: code=%d stderr=%s", locked.archive, code, &stderr)
+		}
+		assertPaused()
+		if out := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+helper+"$", "--format", "{{.Names}}")); out != "" {
+			t.Fatalf("helper still exists after %s: %s", locked.archive, out)
+		}
+		for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
+				t.Fatalf("after %s: %s running = %s, want %s", locked.archive, tc.name, got, tc.state)
+			}
+		}
+		if locked.cancel {
+			docker("rm", "-f", lockName)
 		}
 	}
-	docker("rm", "-f", lockName)
 
 	// Inject a Docker CLI failure for one restart; this is not a daemon-side
 	// restart failure. All other operations use the real CLI and daemon.

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -69,6 +70,29 @@ func RunInside(ctx context.Context, input io.Reader, diagnostics io.Writer) int 
 type Mount struct {
 	Source, Destination string
 	ReadOnly            bool
+}
+
+// Argument encodes whole CSV fields, including their keys. Shell quoting is
+// neither needed nor sufficient for Docker's --mount parser.
+func (m Mount) Argument() (string, error) {
+	if !filepath.IsAbs(m.Source) || !filepath.IsAbs(m.Destination) ||
+		strings.ContainsAny(m.Source+m.Destination, ",\x00\r\n") {
+		return "", errors.New("invalid helper bind mount")
+	}
+	fields := []string{"type=bind", "src=" + m.Source, "dst=" + m.Destination}
+	if m.ReadOnly {
+		fields = append(fields, "readonly")
+	}
+	var out bytes.Buffer
+	writer := csv.NewWriter(&out)
+	if err := writer.Write(fields); err != nil {
+		return "", err
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(out.String(), "\n"), nil
 }
 
 // Spec contains only one selected backup. IntentStore must remain open until
@@ -259,13 +283,9 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	args := []string{"--host", host, "create", "--interactive", "--user",
 		strconv.Itoa(os.Geteuid()) + ":" + strconv.Itoa(os.Getegid())}
 	for _, mount := range spec.Mounts {
-		if !strings.HasPrefix(mount.Source, "/") || !strings.HasPrefix(mount.Destination, "/") ||
-			strings.ContainsAny(mount.Source+mount.Destination, ",\x00\n") {
-			return failure, errors.New("invalid helper bind mount")
-		}
-		value := "type=bind,src=" + mount.Source + ",dst=" + mount.Destination
-		if mount.ReadOnly {
-			value += ",readonly"
+		value, err := mount.Argument()
+		if err != nil {
+			return failure, err
 		}
 		args = append(args, "--mount", value)
 	}

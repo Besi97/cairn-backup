@@ -3,11 +3,14 @@ package dockerhelper
 import (
 	"bytes"
 	"context"
+	"encoding/csv"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 )
 
 func TestBindValidationBeforeStops(t *testing.T) {
@@ -16,9 +19,23 @@ func TestBindValidationBeforeStops(t *testing.T) {
 	if err := os.Symlink(dir, link); err != nil {
 		t.Fatal(err)
 	}
-	// No Docker executable is available: invalid selections must fail before
-	// discovery or explicit stop requests, without touching source paths.
+	calls := filepath.Join(dir, "docker-calls")
+	t.Setenv("TEST_DOCKER_CALLS", calls)
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TEST_DOCKER_CALLS\"\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("PATH", dir)
+	t.Setenv("DOCKER_HOST", "unix:///test.sock")
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	store, err := helperintent.Open(filepath.Join(dir, "state"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
 	for _, auto := range []bool{false, true} {
 		for _, spec := range []Spec{
 			{Volume: "data", BindSource: dir},
@@ -26,8 +43,15 @@ func TestBindValidationBeforeStops(t *testing.T) {
 			{BindSource: filepath.Join(dir, "missing")},
 			{BindSource: "relative"},
 			{BindSource: link},
+			{BindSource: file},
+			{BindSource: dir + "\ninvalid"},
+			{BindSource: dir + "\x00invalid"},
+			{BindSource: dir + ",invalid"},
 		} {
 			spec.AutoStop = auto
+			spec.IntentStore, spec.Image = store, "image"
+			spec.ConfigID, spec.Workflow = strings.Repeat("a", 64), "backup"
+			spec.Request = Request{Args: []string{"create"}, Dir: "/cairn-volume"}
 			if !auto {
 				spec.StopContainers = []string{"app"}
 			}
@@ -36,6 +60,38 @@ func TestBindValidationBeforeStops(t *testing.T) {
 			if result.Outcome != borg.Failure || err == nil || cleanup != nil || out.Len() != 0 {
 				t.Fatalf("invalid source: %+v %v %v %s", result, err, cleanup, &out)
 			}
+			if _, err := os.Stat(calls); !os.IsNotExist(err) {
+				t.Fatalf("Docker contacted before source validation: %v", err)
+			}
+		}
+	}
+}
+
+func TestBindMountArgument(t *testing.T) {
+	for _, mount := range []Mount{
+		{Source: `/srv/quo"ted`, Destination: `/cairn-volume`, ReadOnly: true},
+		{Source: `/srv/repo`, Destination: `/srv/re"po`},
+		{Source: `/srv/keys"`, Destination: `/state/keys`, ReadOnly: true},
+	} {
+		arg, err := mount.Argument()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields, err := csv.NewReader(strings.NewReader(arg)).Read()
+		if err != nil || len(fields) < 3 || fields[1] != "src="+mount.Source || fields[2] != "dst="+mount.Destination {
+			t.Fatalf("mount CSV did not round trip: %q %v %v", arg, fields, err)
+		}
+	}
+	for _, mount := range []Mount{
+		{Source: "relative", Destination: "/data"},
+		{Source: "/data", Destination: "relative"},
+		{Source: "/a\x00b", Destination: "/data"},
+		{Source: "/a\nb", Destination: "/data"},
+		{Source: "/a", Destination: "/b\rc"},
+		{Source: "/a,b", Destination: "/data"},
+	} {
+		if _, err := mount.Argument(); err == nil {
+			t.Fatalf("invalid mount accepted: %+v", mount)
 		}
 	}
 }
