@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT
 user=$(id -un)
 gateway=$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')
-mkdir -p "$base"/{bin,docker,keys,security,cache,repo}
+mkdir -p "$base"/{bin,docker,keys,security,cache,init-security,init-cache,repo}
 sudo mkdir -p /run/sshd
 for key in docker-host borg-host docker-client borg-client wrong-host; do
   ssh-keygen -q -t ed25519 -N '' -f "$base/$key"
@@ -77,7 +77,7 @@ docker context create cairn-remote-ci --docker "host=ssh://$user@127.0.0.1:$dock
 export DOCKER_CONTEXT=cairn-remote-ci
 docker info >/dev/null
 printf 'integration-only passphrase\n' > "$base/passphrase"
-BORG_KEYS_DIR="$base/keys" BORG_SECURITY_DIR="$base/security" BORG_CACHE_DIR="$base/cache" \
+BORG_KEYS_DIR="$base/keys" BORG_SECURITY_DIR="$base/init-security" BORG_CACHE_DIR="$base/init-cache" \
   BORG_PASSPHRASE='integration-only passphrase' borg init --encryption=repokey "$base/repo"
 export CAIRN_REMOTE_FIXTURE="$base"
 export CAIRN_REMOTE_REPOSITORY="ssh://$user@$gateway:$borg_port$base/repo"
