@@ -15,8 +15,9 @@ Docker access is privileged: only grant it to trusted users.
 
 ## Remote Docker context
 
-Remote Docker support is experimental: an end-to-end SSH-context backup and
-fresh-volume restore has not yet been verified in CI. Test your own backup and
+Remote Docker support is experimental. CI exercises an SSH context and a
+separate SSH Borg endpoint on a single Linux runner, including a fresh-volume
+restore; it does not cover every multi-host setup. Test your own backup and
 restore before relying on it.
 
 The remote integration fixture in `cli/scripts/test-remote-docker.sh` is intended
