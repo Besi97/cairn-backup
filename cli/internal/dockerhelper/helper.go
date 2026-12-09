@@ -298,6 +298,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		if err := intent.WriteRecord(record); err != nil {
 			return failure, err
 		}
+		spec.record = &record
 	} else {
 		name = spec.record.Helper
 	}
@@ -364,7 +365,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		result, primary := helperOutcome(code, statusErr, runErr, interrupted)
 		return result, &helperCleanupFailure{primary: primary, cleanup: cleanupErr}
 	}
-	if spec.record != nil {
+	if spec.record != nil && spec.intent != nil {
 		spec.record.HelperState = "removed"
 		if err := intent.WriteRecord(*spec.record); err != nil {
 			result, primary := helperOutcome(code, statusErr, runErr, interrupted)

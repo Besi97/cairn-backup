@@ -103,6 +103,7 @@ func TestRemoteDockerCredentialBoundary(t *testing.T) {
 			t.Setenv("DOCKER_TEST_INPUT", filepath.Join(dir, "input.json"))
 			script := `#!/bin/sh
 printf '%s\n' "$*" >> "$DOCKER_TEST_LOG"
+if [ "$1" = --context ]; then [ "$2" = remote ] || exit 99; shift 2; fi
 case "$1" in
   volume|create|rm) exit 0 ;;
   start) cat > "$DOCKER_TEST_INPUT" ;;
