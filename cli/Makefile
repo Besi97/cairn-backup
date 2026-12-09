@@ -2,7 +2,7 @@ GO ?= go
 VERSION ?= dev
 GOVULNCHECK_VERSION := v1.9.0
 
-.PHONY: build fmt fmt-check vet test integration-test docker-integration-test security check cross-build release release-check
+.PHONY: build fmt fmt-check vet test integration-test docker-integration-test docker-volume-test security check cross-build release release-check
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/cairn ./cmd/cairn
@@ -41,6 +41,18 @@ docker-integration-test:
 
 security:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
+
+# Requires a local Unix socket and shared daemon-host paths (also for TMPDIR).
+docker-volume-test:
+	@test -n "$(CAIRN_DOCKER_TEST_IMAGE)" || { echo "CAIRN_DOCKER_TEST_IMAGE must name a helper image built from this checkout" >&2; exit 1; }
+	@test "$(CAIRN_DOCKER_TRUST_SHARED_PATHS)" = 1 || { echo "Verify shared daemon paths and set CAIRN_DOCKER_TRUST_SHARED_PATHS=1" >&2; exit 1; }
+	@set -e; output=$$(mktemp); trap 'rm -f "$$output"' EXIT; \
+	export CAIRN_DOCKER_TEST_IMAGE="$(CAIRN_DOCKER_TEST_IMAGE)" CAIRN_DOCKER_TEST_REQUIRED=1; \
+	for name in TestDockerVolumeBackupRestore TestDockerBindBackupRestore TestDockerVolumeCreationRace TestDockerVolumeConsumers; do \
+	  if ! $(GO) test -race -count=1 -v -run "^$${name}$$" ./internal/cli > "$$output" 2>&1; then cat "$$output"; exit 1; fi; \
+	  cat "$$output"; \
+	  grep -q "^--- PASS: $${name} " "$$output" || { echo "$$name did not pass (missing or skipped)" >&2; exit 1; }; \
+	done
 
 check: fmt-check vet test security
 

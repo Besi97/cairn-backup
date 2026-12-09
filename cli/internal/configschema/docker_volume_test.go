@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Besi97/cairn-backup/cli/internal/config"
@@ -17,6 +18,19 @@ func TestDockerVolumeAutoStopSchemaAndRuntime(t *testing.T) {
 		autoStop   bool
 	}{
 		{"omitted defaults off", `{type: docker_volume_backup, repository: local, volume: data, archive_name: daily}`, true, false},
+		{"bind source", `{type: docker_volume_backup, repository: local, bind_source: /srv/data, archive_name: daily}`, true, false},
+		{"bind auto stop", `{type: docker_volume_backup, repository: local, bind_source: /srv/data, archive_name: daily, auto_stop: true}`, true, true},
+		{"bind explicit stops", `{type: docker_volume_backup, repository: local, bind_source: /srv/data, archive_name: daily, stop_containers: [app]}`, true, false},
+		{"both sources", `{type: docker_volume_backup, repository: local, volume: data, bind_source: /srv/data, archive_name: daily}`, false, false},
+		{"neither source", `{type: docker_volume_backup, repository: local, archive_name: daily}`, false, false},
+		{"empty bind source", `{type: docker_volume_backup, repository: local, bind_source: "", archive_name: daily}`, false, false},
+		{"relative bind source", `{type: docker_volume_backup, repository: local, bind_source: data, archive_name: daily}`, false, false},
+		{"tilde bind source", `{type: docker_volume_backup, repository: local, bind_source: "~/data", archive_name: daily}`, false, false},
+		{"null bind source", `{type: docker_volume_backup, repository: local, bind_source: null, archive_name: daily}`, false, false},
+		{"numeric bind source", `{type: docker_volume_backup, repository: local, bind_source: 1, archive_name: daily}`, false, false},
+		{"comma bind source", `{type: docker_volume_backup, repository: local, bind_source: "/srv/a,b", archive_name: daily}`, false, false},
+		{"newline bind source", `{type: docker_volume_backup, repository: local, bind_source: "/srv/a\nb", archive_name: daily}`, false, false},
+		{"bind conflicting stop selectors", `{type: docker_volume_backup, repository: local, bind_source: /srv/data, archive_name: daily, auto_stop: true, stop_containers: []}`, false, false},
 		{"enabled", `{type: docker_volume_backup, repository: local, volume: data, archive_name: daily, auto_stop: true}`, true, true},
 		{"explicitly disabled", `{type: docker_volume_backup, repository: local, volume: data, archive_name: daily, auto_stop: false}`, true, false},
 		{"omitted with empty list", `{type: docker_volume_backup, repository: local, volume: data, archive_name: daily, stop_containers: []}`, true, false},
@@ -62,9 +76,13 @@ func TestDockerVolumeAutoStopSchemaAndRuntime(t *testing.T) {
 				t.Fatalf("runtime error = %v, want valid %v (schema error: %v)", runtimeErr, tc.valid, schemaErr)
 			}
 			if tc.valid {
-				got := selected.Workflows["manual"].Stages[0].Tasks[0].AutoStop
+				task := selected.Workflows["manual"].Stages[0].Tasks[0]
+				got := task.AutoStop
 				if got != tc.autoStop {
 					t.Fatalf("runtime auto_stop = %v, want %v", got, tc.autoStop)
+				}
+				if strings.Contains(tc.task, "bind_source:") && (task.BindSource != "/srv/data" || task.Volume != "") {
+					t.Fatalf("runtime bind selector lost: %+v", task)
 				}
 			}
 		})

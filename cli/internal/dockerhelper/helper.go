@@ -21,6 +21,7 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
+	"github.com/Besi97/cairn-backup/cli/internal/volume"
 )
 
 // Request is the private stdin protocol between the host and Cairn image.
@@ -74,6 +75,7 @@ type Mount struct {
 // Run returns; its marker is persisted before Docker is contacted.
 type Spec struct {
 	Image, Volume, ConfigID, Workflow string
+	BindSource                        string
 	StopContainers                    []string
 	AutoStop                          bool
 	// LocalRepository is mounted at its host path, preserving Borg's recorded
@@ -88,13 +90,40 @@ type Spec struct {
 
 var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
+// Source identifies the selected mount for discovery and display.
+func (s Spec) Source() string {
+	if s.BindSource != "" {
+		return s.BindSource
+	}
+	return s.Volume
+}
+
+func (s Spec) validateSource() error {
+	if (s.Volume == "") == (s.BindSource == "") {
+		return errors.New("provide exactly one volume or bind_source")
+	}
+	if s.BindSource != "" {
+		return volume.BindDirectory(s.BindSource)
+	}
+	if !volumeName.MatchString(s.Volume) {
+		return errors.New("invalid Docker volume name")
+	}
+	return nil
+}
+
 // Run creates a named container, attaches to it, and confirms removal before
 // clearing the durable marker. Any ambiguous Docker error retains the marker.
 func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
 	failure := borg.Result{Outcome: borg.Failure, ExitCode: -1}
 	if spec.IntentStore == nil || spec.Image == "" || strings.HasPrefix(spec.Image, "-") ||
-		!volumeName.MatchString(spec.Volume) || strings.ContainsAny(spec.Image, "\x00\n") {
+		strings.ContainsAny(spec.Image, "\x00\n") {
 		return failure, errors.New("invalid Docker helper specification")
+	}
+	if err := spec.validateSource(); err != nil {
+		return failure, err
+	}
+	if spec.BindSource != "" {
+		spec.Mounts = append(spec.Mounts, Mount{Source: spec.BindSource, Destination: "/cairn-volume", ReadOnly: true})
 	}
 	if spec.Request.Dir != "/cairn-volume" || len(spec.Request.Args) == 0 || spec.Request.Args[0] != "create" {
 		return failure, errors.New("invalid Docker helper backup")
@@ -264,20 +293,24 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		}
 		return intent.Clear()
 	}
+	// Bind mounts use --mount, which rejects missing daemon-side sources.
 	// Docker's volume mount would silently create a missing named volume.
-	inspect := exec.Command("docker", "--host", host, "volume", "inspect", spec.Volume)
-	inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
-	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
-		clearErr := clear()
-		if borg.IsCancellation(err) {
-			if clearErr != nil {
-				clearErr = &borg.SecondaryError{Err: clearErr}
+	if spec.Volume != "" {
+		inspect := exec.Command("docker", "--host", host, "volume", "inspect", spec.Volume)
+		inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
+		if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
+			clearErr := clear()
+			if borg.IsCancellation(err) {
+				if clearErr != nil {
+					clearErr = &borg.SecondaryError{Err: clearErr}
+				}
+				return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(err, clearErr)
 			}
-			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, errors.Join(err, clearErr)
+			return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), clearErr)
 		}
-		return failure, errors.Join(fmt.Errorf("inspect Docker volume: %w", err), clearErr)
+		args = append(args, "--mount", "type=volume,src="+spec.Volume+",dst=/cairn-volume,readonly,volume-nocopy")
 	}
-	args = append(args, "--name", name, "--mount", "type=volume,src="+spec.Volume+",dst=/cairn-volume,readonly,volume-nocopy", spec.Image, "__docker-volume-helper")
+	args = append(args, "--name", name, spec.Image, "__docker-volume-helper")
 	if spec.record != nil {
 		spec.record.HelperState = "create_requested"
 		if err := intent.WriteRecord(*spec.record); err != nil {

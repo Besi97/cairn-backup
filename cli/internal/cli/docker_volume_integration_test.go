@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -229,6 +230,14 @@ workflows:
 // Set CAIRN_DOCKER_TEST_IMAGE to a locally built image of this checkout.
 // The daemon and test process must share the host filesystem and Unix socket.
 func TestDockerVolumeBackupRestore(t *testing.T) {
+	testDockerBackupRestore(t, false)
+}
+
+func TestDockerBindBackupRestore(t *testing.T) {
+	testDockerBackupRestore(t, true)
+}
+
+func testDockerBackupRestore(t *testing.T, bind bool) {
 	image := os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
 	if image == "" {
 		if os.Getenv("CAIRN_DOCKER_TEST_REQUIRED") == "1" {
@@ -252,16 +261,35 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		return string(out)
 	}
 	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	base := t.TempDir()
 	source, restored := "cairn-193-source-"+suffix, "cairn-193-restore-"+suffix
-	docker("volume", "create", source)
-	t.Cleanup(func() { exec.Command("docker", "volume", "rm", source).Run() })
+	sourceMount := func(path string) string { return "type=volume,src=" + path + ",dst=/data" }
+	selector := "volume"
+	if bind {
+		source = filepath.Join(base, "source")
+		if err := os.MkdirAll(filepath.Join(source, "nested"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		sourceMount = func(path string) string { return "type=bind,src=" + path + ",dst=/data" }
+		selector = "bind_source"
+	} else {
+		docker("volume", "create", source)
+		t.Cleanup(func() { exec.Command("docker", "volume", "rm", source).Run() })
+	}
 	docker("volume", "create", restored)
 	t.Cleanup(func() { exec.Command("docker", "volume", "rm", restored).Run() })
-	docker("run", "--rm", "--mount", "type=volume,src="+source+",dst=/data", "alpine:3.22", "sh", "-c", "printf 'volume contents\\n' > /data/payload")
+	docker("run", "--rm", "--mount", sourceMount(source), "alpine:3.22", "sh", "-c", "printf 'volume contents\\n' > /data/payload; ln -s payload /data/link")
 	docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data", "alpine:3.22", "chmod", "777", "/data")
 	app, worker, stopped := "cairn-196-app-"+suffix, "cairn-196-worker-"+suffix, "cairn-196-stopped-"+suffix
 	for _, name := range []string{app, worker, stopped} {
-		mountSpec := "type=volume,src=" + source + ",dst=/data"
+		mountPath := source
+		if bind && name == app {
+			mountPath = base // Parent source overlaps the selected directory.
+		}
+		if bind && name == worker {
+			mountPath = filepath.Join(source, "nested") // Child source overlaps too.
+		}
+		mountSpec := sourceMount(mountPath)
 		if name == worker {
 			mountSpec += ",readonly"
 		}
@@ -270,7 +298,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	}
 	docker("start", app, worker)
 	paused := "cairn-197-paused-" + suffix
-	docker("run", "-d", "--name", paused, "--mount", "type=volume,src="+source+",dst=/data,readonly", "alpine:3.22", "sleep", "3600")
+	docker("run", "-d", "--name", paused, "--mount", sourceMount(source)+",readonly", "alpine:3.22", "sleep", "3600")
 	t.Cleanup(func() {
 		exec.Command("docker", "unpause", paused).Run()
 		exec.Command("docker", "rm", "-f", paused).Run()
@@ -283,9 +311,15 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		}
 	}
 	unrelated := "cairn-197-unrelated-" + suffix
-	docker("run", "-d", "--name", unrelated, "alpine:3.22", "sleep", "3600")
+	unrelatedArgs := []string{"run", "-d", "--name", unrelated}
+	if bind {
+		if err := os.Mkdir(source+"-sibling", 0755); err != nil {
+			t.Fatal(err)
+		}
+		unrelatedArgs = append(unrelatedArgs, "--mount", sourceMount(source+"-sibling"))
+	}
+	docker(append(unrelatedArgs, "alpine:3.22", "sleep", "3600")...)
 	t.Cleanup(func() { exec.Command("docker", "rm", "-f", unrelated).Run() })
-	base := t.TempDir()
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
@@ -300,13 +334,28 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	uid := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
 	mount := "type=bind,src=" + repo + ",dst=/repo"
 	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image, "init", "--encryption=repokey", "/repo")
-	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, volume: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", source, image, app, worker, stopped)
+	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, %s: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", selector, source, image, app, worker, stopped)
 	path := filepath.Join(base, "config.yaml")
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var stdout, stderr bytes.Buffer
-	missing := strings.Replace(config, source, "cairn-193-missing-"+suffix, 1)
+	if bind {
+		if code := Run(ctx, []string{"volume", "consumers", "--bind-source", source}, &stdout, &stderr, "test"); code != 0 {
+			t.Fatalf("bind discovery exit %d: %s", code, &stderr)
+		}
+		for _, want := range []string{app + "\trunning\tread-write", worker + "\trunning\tread-only", stopped + "\tcreated\tread-write", paused + "\tpaused\tread-only"} {
+			if !strings.Contains(stdout.String(), want) {
+				t.Fatalf("missing consumer %q: %s", want, &stdout)
+			}
+		}
+		if strings.Contains(stdout.String(), unrelated) {
+			t.Fatalf("similarly named sibling discovered: %s", &stdout)
+		}
+		stdout.Reset()
+		stderr.Reset()
+	}
+	missing := strings.Replace(config, source, source+"-missing", 1)
 	if err := os.WriteFile(path, []byte(missing), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -316,6 +365,21 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 	for _, tc := range []struct{ name, state string }{{app, "true"}, {worker, "true"}, {stopped, "false"}} {
 		if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", tc.name)); got != tc.state {
 			t.Fatalf("after missing volume: %s running = %s, want %s", tc.name, got, tc.state)
+		}
+	}
+	if bind {
+		if _, err := os.Stat(source + "-missing"); !os.IsNotExist(err) {
+			t.Fatalf("missing bind source was created: %v", err)
+		}
+		// Verify explicit stopping succeeds before exercising auto-stop.
+		explicit := strings.Replace(config, "archive_name: test", "archive_name: explicit", 1)
+		if err := os.WriteFile(path, []byte(explicit), 0600); err != nil {
+			t.Fatal(err)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code != 0 {
+			t.Fatalf("explicit bind backup exit %d: %s", code, &stderr)
 		}
 	}
 	// Exercise auto-stop with both read-write and read-only consumers.
@@ -345,8 +409,19 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatalf("restored: %q", got)
 	}
 	listing := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "find", "/data", "-mindepth", "1")
-	if listing != "/data/payload\n" {
+	expected := "/data/link\n/data/payload\n"
+	if bind {
+		expected += "/data/nested\n"
+	}
+	paths := strings.Fields(listing)
+	sort.Strings(paths)
+	wantPaths := strings.Fields(expected)
+	sort.Strings(wantPaths)
+	if strings.Join(paths, "\n") != strings.Join(wantPaths, "\n") {
 		t.Fatalf("restored paths: %q", listing)
+	}
+	if target := strings.TrimSpace(docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "readlink", "/data/link")); target != "payload" {
+		t.Fatalf("internal symlink changed: %q", target)
 	}
 	// Reusing the archive name makes real Borg fail after the helper starts.
 	stdout.Reset()
@@ -428,6 +503,28 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 			continue
 		}
 		helper = record.Helper
+		if bind {
+			mounts := docker("inspect", "--format", "{{json .Mounts}}", helper)
+			var entries []struct {
+				Type, Source, Destination string
+				RW                        bool
+			}
+			if err := json.Unmarshal([]byte(mounts), &entries); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, entry := range entries {
+				if entry.Destination == "/cairn-volume" {
+					found = entry.Type == "bind" && entry.Source == source && !entry.RW
+				}
+			}
+			if !found {
+				t.Fatalf("helper source is not the selected read-only bind: %s", mounts)
+			}
+			if output, err := exec.CommandContext(ctx, "docker", "exec", helper, "touch", "/cairn-volume/write-probe").CombinedOutput(); err == nil || !strings.Contains(string(output), "Read-only file system") {
+				t.Fatalf("helper write probe did not fail read-only: %v %s", err, output)
+			}
+		}
 		for _, name := range []string{app, worker, stopped} {
 			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", name)); got != "false" {
 				t.Fatalf("while Borg is running: %s running = %s, want false", name, got)

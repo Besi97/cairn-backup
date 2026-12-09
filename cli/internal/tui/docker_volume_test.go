@@ -161,6 +161,44 @@ func TestDockerVolumeTaskInspector(t *testing.T) {
 		"Helper cleanup is part of the task", "removal may fail or require manual recovery")
 }
 
+func TestBindTaskDiscoveryAndConfirmation(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	w := m.selected.Workflows["backup"]
+	w.Stages[0].Tasks[0].Volume = ""
+	w.Stages[0].Tasks[0].BindSource = "/srv/application/data"
+	w.Stages[0].Tasks[0].AutoStop = true
+	m.selected.Workflows["backup"] = w
+	m.volumeDiscovery.source = func(ctx context.Context, name string) ([]volume.Consumer, error) {
+		if name != "/srv/application/data" {
+			t.Errorf("discovery source = %q", name)
+		}
+		return []volume.Consumer{{ID: "one", Name: "writer", State: "running"}}, nil
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 'v', 0)
+	if cmd == nil || m.volumePending != "/srv/application/data" {
+		t.Fatal("bind inspector did not start discovery")
+	}
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	contains(t, m, "Bind source consumers", "writer")
+	m, _ = press(m, tea.KeyEscape, 0)
+	m, cmd = press(m, 's', 0)
+	if cmd == nil || m.page != confirmPage {
+		t.Fatal("bind preview did not start")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	text := m.confirmation()
+	for _, want := range []string{"Bind source: /srv/application/data", "writer", "not a snapshot", "discovered again"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in confirmation: %s", want, text)
+		}
+	}
+}
+
 func TestDockerVolumeInspectorShowsDiscoveryAndCleanup(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
 	w := m.selected.Workflows["backup"]
