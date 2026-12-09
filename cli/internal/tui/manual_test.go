@@ -155,7 +155,7 @@ func TestDockerVolumePlanAndProgress(t *testing.T) {
 	}
 	m.prepared = &workflow.Manual{Plan: plan}
 	text := m.confirmation()
-	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2", "Stop targets: app, worker", "restarted during task cleanup"} {
+	for _, want := range []string{"docker_volume_backup → repo", "Volume: app-data", "Image: cairn:test", "daily", "not a snapshot", "Helper cleanup is part of this task", "may fail or require manual recovery", "Stage 2", "Stop targets: app, worker", "restart attempts during task cleanup", "external stop", "may resume"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in %q", want, text)
 		}

@@ -70,10 +70,13 @@ type Model struct {
 	exiting         bool
 	interrupted     bool
 	volumeJob       int
+	volumeJobKind   volumeJobKind
 	volumeName      string
+	volumePending   string
 	volumeLoading   bool
 	volumeRows      []volume.Consumer
 	volumeErr       error
+	volumePreview   map[string]volumePreview
 	volumeDiscovery *volumeDiscovery
 }
 
@@ -121,7 +124,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		keyMsg, isKey := msg.(tea.KeyPressMsg)
 		quitting := isKey && (key.Matches(keyMsg, m.keys.Interrupt) || (key.Matches(keyMsg, m.keys.Quit) && !m.browser.editing))
 		wasInspector := previousPage == workflowPage || previousPage == taskPage
-		if quitting || (wasInspector && (previousPage != updated.page || previousWorkflow != updated.workflowName() || previousTask != updated.task)) {
+		if quitting || (previousPage == confirmPage && updated.page != confirmPage) || (wasInspector && m.volumeJob == updated.volumeJob && (previousPage != updated.page || previousWorkflow != updated.workflowName() || previousTask != updated.task)) {
 			updated.stopVolume()
 			updated.refresh()
 		}
@@ -132,10 +135,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case volumeResult:
-		if msg.job != m.volumeJob {
+		if msg.job != m.volumeJob || msg.kind != m.volumeJobKind || !m.volumeLoading {
 			return m, nil
 		}
-		m.volumeLoading, m.volumeRows, m.volumeErr = false, msg.rows, msg.err
+		m.volumeLoading = false
+		if msg.kind == volumeConfirmation {
+			m.volumePreview = msg.preview
+		} else {
+			m.volumeName, m.volumeRows, m.volumeErr = m.volumePending, msg.rows, msg.err
+		}
 		m.refresh()
 		return m, nil
 	case manualProgressWait:
@@ -187,6 +195,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.prepared, m.page = nil, m.confirmFrom
 				return m.changed()
 			case msg.Code == 'y':
+				if m.volumeLoading {
+					return m, nil
+				}
 				cmd := m.runs.start(*m.prepared)
 				m.prepared, m.progressFrom, m.page = nil, m.confirmFrom, progressPage
 				m.refresh()
@@ -210,10 +221,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
 			m.volumeJob++
-			m.volumeName, m.volumeLoading = m.selectedTask().Volume, true
-			m.volumeRows, m.volumeErr = nil, nil
+			m.volumeJobKind = volumeInspector
+			m.volumePending, m.volumeLoading = m.selectedTask().Volume, true
 			m.refresh()
-			return m, m.volumeDiscovery.start(m.volumeJob, m.volumeName)
+			return m, m.volumeDiscovery.start(m.volumeJob, m.volumePending)
 		case key.Matches(msg, m.keys.Interrupt):
 			m.browser.stop()
 			m.history.stop()
@@ -248,6 +259,21 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.prepared, m.confirmFrom, m.page = &manual, m.page, confirmPage
+			var names []string
+			for _, stage := range manual.Plan.Stages {
+				for _, task := range stage {
+					if task.Docker != nil && task.Docker.AutoStop {
+						names = append(names, task.Docker.Volume)
+					}
+				}
+			}
+			if len(names) > 0 {
+				m.volumeJob++
+				m.volumeJobKind = volumeConfirmation
+				m.volumeLoading, m.volumePreview = true, nil
+				m.refresh()
+				return m, m.volumeDiscovery.startPreview(m.volumeJob, names)
+			}
 			return m.changed()
 		case (m.page == historyPage || m.page == runPage) && key.Matches(msg, m.keys.Refresh):
 			return m.startHistory()

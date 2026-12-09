@@ -7,12 +7,14 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/runlock"
@@ -52,21 +54,40 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 	go func() {
 		defer close(done)
 		defer stop()
-		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
-			message := progressMessage(event)
-			if message != "" {
+		var mu sync.Mutex
+		targetSummary := ""
+		send := func(message string) {
+			mu.Lock()
+			defer mu.Unlock()
+			if targetSummary != "" {
+				message += "\n" + targetSummary
+			}
+			select {
+			case progress <- manualProgress{message}:
+			default:
+				select {
+				case <-progress:
+				default:
+				}
 				select {
 				case progress <- manualProgress{message}:
 				default:
-					select {
-					case <-progress:
-					default:
-					}
-					select {
-					case progress <- manualProgress{message}:
-					default:
-					}
 				}
+			}
+		}
+		ctx = dockerhelper.WithTargetsObserver(ctx, func(event dockerhelper.AutoStopEvent) {
+			mu.Lock()
+			if targetSummary != "" {
+				targetSummary += "\n"
+			}
+			targetSummary += autoStopMessage(event)
+			mu.Unlock()
+			send("RUNNING: auto-stop update.")
+		})
+		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
+			message := progressMessage(event)
+			if message != "" {
+				send(message)
 			}
 			return nil
 		})
@@ -94,9 +115,32 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if r.recovery {
 			message += " " + helperRecoveryNotice
 		}
+		mu.Lock()
+		if targetSummary != "" {
+			message += "\n" + targetSummary
+		}
+		mu.Unlock()
 		result <- manualDone{message}
 	}()
 	return waitManual(result, progress)
+}
+
+func autoStopMessage(event dockerhelper.AutoStopEvent) string {
+	var names []string
+	for _, row := range event.Consumers {
+		names = append(names, config.DisplayText(row.Name)+" ("+config.DisplayText(row.ID)+")")
+	}
+	if len(names) == 0 {
+		names = append(names, "none")
+	}
+	label := "Discovered auto-stop candidates"
+	switch event.Kind {
+	case "paused":
+		label = "Skipped paused consumers"
+	case "stopped":
+		label = "Stop request succeeded"
+	}
+	return label + " for " + config.DisplayText(event.Volume) + ": " + strings.Join(names, ", ")
 }
 
 const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent until the helper is absent and target containers are safely recovered. An incomplete marker may not identify all containers. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
@@ -165,7 +209,11 @@ func (r *manualRunner) close() {
 
 func (m Model) confirmation() string {
 	plan := m.prepared.Plan
-	rows := []string{"y: confirm start · Esc: cancel · ↑↓: scroll",
+	instructions := "y: confirm start · Esc: cancel · ↑↓: scroll"
+	if m.volumeLoading {
+		instructions = "Waiting for volume preview · Esc: cancel · ↑↓: scroll"
+	}
+	rows := []string{instructions,
 		section("Workflow", config.DisplayText(plan.Name)), "Stages run in order; tasks in each stage run concurrently."}
 	for i, stage := range plan.Stages {
 		rows = append(rows, heading(fmt.Sprintf("Stage %d", i+1)))
@@ -189,7 +237,17 @@ func (m Model) confirmation() string {
 					for _, target := range task.Docker.StopContainers {
 						targets = append(targets, config.DisplayText(target))
 					}
-					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Containers stopped by this task are restarted during task cleanup; recovery may be required.")
+					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Successful stop requests are followed by restart attempts during task cleanup; recovery may be required.")
+				}
+				if task.Docker.AutoStop {
+					text := "Discovering current matches..."
+					if p, ok := m.volumePreview[task.Docker.Volume]; ok {
+						text = previewTargets(p)
+					}
+					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Containers observed paused at discovery or recheck are skipped. Successful stop requests are followed by restart attempts during task cleanup.")
+				}
+				if task.Docker.AutoStop || len(task.Docker.StopContainers) > 0 {
+					rows = append(rows, "Coordinate stack changes during backup. Docker may report success after an external stop, causing Cairn to attempt a restart; Docker stop may resume a container paused after the check.")
 				}
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
@@ -210,6 +268,11 @@ func (m Model) confirmation() string {
 				m.configuredFields("workflows", plan.Name, "finally", strconv.Itoa(i)))
 		}
 	}
-	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.", "Review all stages. Press y to start; Esc cancels.")
+	rows = append(rows, "Commands run with Cairn's permissions. Prune can delete archives; compact reclaims repository space.")
+	if m.volumeLoading {
+		rows = append(rows, "Wait for the preview before confirming; Esc cancels.")
+	} else {
+		rows = append(rows, "Review all stages. Press y to start; Esc cancels.")
+	}
 	return strings.Join(rows, "\n\n")
 }

@@ -75,6 +75,7 @@ type Mount struct {
 type Spec struct {
 	Image, Volume, ConfigID, Workflow string
 	StopContainers                    []string
+	AutoStop                          bool
 	// LocalRepository is mounted at its host path, preserving Borg's recorded
 	// repository location and relocation checks.
 	LocalRepository string

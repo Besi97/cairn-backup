@@ -20,6 +20,7 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 type Consumer struct {
 	Name, ID, State, Destination, Mode string
+	Running, Paused                    bool
 }
 
 // DockerError identifies the failed operation without exposing Docker output.
@@ -90,8 +91,12 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 		}
 		var containers []struct {
 			ID, Name string
-			State    struct{ Status string }
-			Mounts   []struct {
+			State    struct {
+				Status  string
+				Running bool
+				Paused  bool
+			}
+			Mounts []struct {
 				Type, Name, Destination string
 				RW                      bool
 			}
@@ -106,7 +111,7 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 					if mount.RW {
 						mode = "read-write"
 					}
-					result = append(result, Consumer{strings.TrimPrefix(c.Name, "/"), c.ID, c.State.Status, mount.Destination, mode})
+					result = append(result, Consumer{Name: strings.TrimPrefix(c.Name, "/"), ID: c.ID, State: c.State.Status, Destination: mount.Destination, Mode: mode, Running: c.State.Running || c.State.Status == "running", Paused: c.State.Paused || c.State.Status == "paused"})
 				}
 			}
 		}

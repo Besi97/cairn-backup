@@ -44,17 +44,28 @@ same stage may contain at most one Docker volume task; use separate stages.
 The volume root is archived as `.`; no other workflow tasks are sent to the helper.
 The volume is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
-Names are resolved once to Docker IDs. Cairn leaves initially stopped containers
-alone and attempts to restart only containers whose stop it confirmed. Restart
+Alternatively set `auto_stop: true` instead of `stop_containers` to discover
+running, unpaused consumers of the selected volume at execution time, including
+read-only mounts. Consumers observed paused during discovery or the final
+recheck are reported and skipped; the backup continues. The default is not to
+stop any containers.
+Names are resolved once to Docker IDs. Cairn skips containers observed stopped
+and attempts to restart only those whose stop request succeeded. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
-failed stop skips the backup and attempts to restart earlier confirmed stops.
+failed stop skips the backup and attempts to restart earlier successful stops.
 Each restart attempt has its own 10-second deadline. Cleanup errors are
 reported separately from the backup task outcome and fail the workflow. A failure or
 ambiguous result may require manual recovery below.
 
 **This is not a snapshot:** other containers, host processes, or external
-actors can still write to the volume or change container state. Operators must
-coordinate those actors and arrange application-level quiescence if required.
+actors can still start or restart containers, write to the volume, or change
+mounts and container state after discovery or during the backup, including
+unpausing a skipped consumer. For both explicit and automatic stops, state
+checks and Docker stop requests are not atomic. Docker may report a successful
+stop even if another actor already stopped the container; Cairn may then restart
+it. If another actor pauses a container after the final check, Docker stop may
+resume and stop it. **Coordinate stack state changes during backup**, and arrange
+application-level quiescence if required.
 
 Run `cairn volume consumers application-data` to list attached containers,
 including stopped containers, with their state, mount mode and destination.
@@ -72,7 +83,11 @@ task or progress event.
 Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
 When Cairn detects a potentially retained helper intent, the TUI completion
 message points to the recovery steps below, including after cancellation.
-Configured stop targets and the implied restart are shown in the confirmation.
+The confirmation waits for point-in-time auto-stop matches or a discovery error.
+The run distinguishes discovered candidates, skipped paused consumers and
+successful stop requests. A successful request does not prove another actor
+didn't change the container immediately beforehand. Neither discovery prevents
+subsequent external changes.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
@@ -113,9 +128,12 @@ inaccessible, empty or incomplete marker may not identify all affected
 containers. Never treat a partial name or ID as an identity.
 
 States `stop_requested` and `restart_requested` mean the result is unknown,
-not that the action succeeded or failed. `stopped` means Cairn recorded its
-successful stop; `restarted` means it recorded a successful restart.
-`initially_stopped` was not stopped by this run. A crash between a Docker
+not that the action succeeded or failed. `stopped` means Cairn recorded a
+successful stop request, not proof that it caused the stop; `restarted` means
+it recorded a successful restart request.
+`initially_stopped` was not stopped by this run. `skipped` means an auto-stop
+candidate was paused or stopped on recheck and no stop was requested by Cairn.
+A crash between a Docker
 action and its durable record can leave even the preceding state stale. Check
 Docker and application state, including the actions of other actors, before
 deciding what to do. Cairn never replays a stale marker automatically.

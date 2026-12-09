@@ -65,6 +65,7 @@ type Task struct {
 	Repository     string          `json:"repository"`
 	Volume         string          `json:"volume"`
 	StopContainers []string        `json:"stop_containers"`
+	AutoStop       bool            `json:"auto_stop"`
 	Image          string          `json:"image"`
 	ArchivePrefix  string          `json:"archive_prefix"`
 	ArchiveName    string          `json:"archive_name"`

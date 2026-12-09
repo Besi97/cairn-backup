@@ -273,6 +273,46 @@ workflows:
 	}
 }
 
+func TestAutoStopSchemaAndPreparation(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	template := `version: 1
+repositories: {local: {location: ./repo}}
+workflows:
+  job:
+    stages:
+      - tasks:
+          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: daily%s}
+`
+	for _, tc := range []struct {
+		options     string
+		valid, auto bool
+	}{
+		{"", true, false},
+		{", auto_stop: true", true, true},
+		{", auto_stop: false, stop_containers: [app]", true, false},
+		{", auto_stop: true, stop_containers: [app]", false, false},
+		{", auto_stop: true, stop_containers: []", false, false},
+		{", auto_stop: invalid", false, false},
+	} {
+		if err := os.WriteFile(path, []byte(fmt.Sprintf(template, tc.options)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		selected, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
+		if (err == nil) != tc.valid {
+			t.Errorf("%q: %v", tc.options, err)
+			continue
+		}
+		if !tc.valid {
+			continue
+		}
+		plan, err := Prepare(selected, "job", time.Now())
+		if err != nil || plan.Stages[0][0].Docker.AutoStop != tc.auto {
+			t.Fatalf("%q: %+v %v", tc.options, plan, err)
+		}
+	}
+}
+
 func TestRejectConcurrentDockerTasks(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

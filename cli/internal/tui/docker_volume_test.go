@@ -13,13 +13,29 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
+
+func TestAutoStopRunMessagesDistinguishActions(t *testing.T) {
+	row := volume.Consumer{Name: "reader", ID: "id"}
+	for _, tc := range []struct{ kind, want string }{
+		{"candidates", "Discovered auto-stop candidates"},
+		{"paused", "Skipped paused consumers"},
+		{"stopped", "Stop request succeeded"},
+	} {
+		text := autoStopMessage(dockerhelper.AutoStopEvent{Volume: "data", Kind: tc.kind, Consumers: []volume.Consumer{row}})
+		if !strings.Contains(text, tc.want) || !strings.Contains(text, "reader (id)") {
+			t.Fatalf("%s: %s", tc.kind, text)
+		}
+	}
+}
 
 const volumeConfig = `version: 1
 repositories:
@@ -154,10 +170,124 @@ func TestDockerVolumeInspectorShowsDiscoveryAndCleanup(t *testing.T) {
 	m, _ = press(m, tea.KeyEnter, 0)
 	m, _ = press(m, tea.KeyEnter, 0)
 	detail := m.taskDetail()
-	for _, want := range []string{"Container cleanup", "restarted during task cleanup", "Volume consumers"} {
+	for _, want := range []string{"Container cleanup", "restart attempts during task cleanup", "Volume consumers", "not atomic"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("task detail missing %q: %s", want, detail)
 		}
+	}
+}
+
+func TestAutoStopConfirmationDiscovery(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	w := m.selected.Workflows["backup"]
+	w.Stages[0].Tasks[0].AutoStop = true
+	m.selected.Workflows["backup"] = w
+	m.volumeDiscovery.source = func(ctx context.Context, name string) ([]volume.Consumer, error) {
+		return []volume.Consumer{
+			{Name: "reader", ID: "one", State: "running", Mode: "read-only"},
+			{Name: "stopped", ID: "two", State: "exited"},
+			{Name: "paused", ID: "three", State: "paused", Running: true, Paused: true},
+		}, nil
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 's', 0)
+	if cmd == nil || !m.volumeLoading || m.page != confirmPage {
+		t.Fatal("preview not started")
+	}
+	if !strings.Contains(m.confirmation(), "point-in-time") {
+		t.Fatal("missing preview caveat")
+	}
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	text := m.confirmation()
+	if !strings.Contains(text, "reader") || !strings.Contains(text, "Observed paused in preview: paused") || strings.Contains(text, "stopped,") || !strings.Contains(text, "discovered again") ||
+		!strings.Contains(text, "observed paused at discovery or recheck are skipped") || !strings.Contains(text, "external stop") || !strings.Contains(text, "may resume") {
+		t.Fatalf("unexpected preview: %s", text)
+	}
+}
+
+func TestAutoStopConfirmationWaitsForPreview(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rows []volume.Consumer
+		err  error
+		want string
+	}{
+		{"match", []volume.Consumer{{ID: "one", Name: "reader", State: "running"}}, nil, "reader"},
+		{"empty", nil, nil, "running candidates: none"},
+		{"failure", nil, errors.New("private error"), "Discovery failed; execution will retry."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			w := m.selected.Workflows["backup"]
+			w.Stages[0].Tasks[0].AutoStop = true
+			m.selected.Workflows["backup"] = w
+			started, release := make(chan struct{}), make(chan struct{})
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				close(started)
+				select {
+				case <-release:
+					return tc.rows, tc.err
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			defer m.volumeDiscovery.close()
+			m.runs.run = func(context.Context, workflow.Manual) (workflow.Result, error) {
+				return workflow.Result{Outcome: borg.Success}, nil
+			}
+			m, _ = press(m, tea.KeyEnter, 0)
+			m, preview := press(m, 's', 0)
+			<-started
+			m, cmd := press(m, 'y', 0)
+			if cmd != nil || m.page != confirmPage || m.runs.active || !strings.Contains(m.confirmation(), "Wait for the preview") {
+				t.Fatal("confirmation started before preview completed")
+			}
+			close(release)
+			next, _ := m.Update(preview())
+			m = next.(Model)
+			if !strings.Contains(m.confirmation(), tc.want) || strings.Contains(m.confirmation(), "private error") {
+				t.Fatalf("preview: %s", m.confirmation())
+			}
+			m, cmd = press(m, 'y', 0)
+			if cmd == nil || m.page != progressPage || !m.runs.active {
+				t.Fatal("confirmation did not start after preview")
+			}
+			<-m.runs.done
+		})
+	}
+}
+
+func TestAutoStopConfirmationCancelsDiscovery(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	w := m.selected.Workflows["backup"]
+	w.Stages[0].Tasks[0].AutoStop = true
+	m.selected.Workflows["backup"] = w
+	started, stopped := make(chan struct{}), make(chan struct{})
+	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+		close(started)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 's', 0)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview did not start")
+	}
+	m, _ = press(m, tea.KeyEscape, 0)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("preview not canceled")
+	}
+	next, _ := m.Update(cmd())
+	if next.(Model).volumePreview != nil {
+		t.Fatal("stale preview accepted")
 	}
 }
 
@@ -184,11 +314,189 @@ func TestVolumeDiscoveryInTaskInspector(t *testing.T) {
 	if next.(Model).volumeErr != nil {
 		t.Fatal("stale result replaced current discovery")
 	}
+	m, _ = press(m, 'v', 0)
 	next, _ = m.Update(volumeResult{job: m.volumeJob, err: errors.New("secret\x1b[31m")})
 	m = next.(Model)
 	contains(t, m, "Discovery failed")
 	if strings.Contains(m.View().Content, "secret") {
 		t.Fatal("Docker diagnostics exposed in TUI")
+	}
+}
+
+func TestAutoStopPreviewPreservesInspectorDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, inspectorWant string
+		inspectorErr        bool
+		previewErr          bool
+		cancel              bool
+	}{
+		{"preview matches", "inspector-reader", false, false, false},
+		{"preview failure", "inspector-reader", false, true, false},
+		{"cancel preview", "inspector-reader", false, false, true},
+		{"inspector failure", "Discovery failed", true, false, false},
+		{"cancel with inspector failure", "Discovery failed", true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			w := m.selected.Workflows["backup"]
+			w.Stages[0].Tasks[0].AutoStop = true
+			m.selected.Workflows["backup"] = w
+			started := make(chan struct{})
+			calls := 0
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				calls++
+				if calls == 1 {
+					if tc.inspectorErr {
+						return nil, errors.New("inspector error")
+					}
+					return []volume.Consumer{{Name: "inspector-reader", ID: "one", State: "running", Mode: "read-only", Destination: "/data"}}, nil
+				}
+				close(started)
+				if tc.cancel {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				if tc.previewErr {
+					return nil, errors.New("preview error")
+				}
+				return []volume.Consumer{{Name: "preview-writer", ID: "two", State: "running"}}, nil
+			}
+			defer m.volumeDiscovery.close()
+			m, _ = press(m, tea.KeyEnter, 0)
+			m, inspector := press(m, 'v', 0)
+			next, _ := m.Update(inspector())
+			m = next.(Model)
+			if !strings.Contains(m.volumeDetails("app-data"), tc.inspectorWant) {
+				t.Fatalf("inspector before preview: %s", m.volumeDetails("app-data"))
+			}
+			m, preview := press(m, 's', 0)
+			<-started
+			// Even a result with the active job number cannot cross result kinds.
+			next, _ = m.Update(volumeResult{job: m.volumeJob, kind: volumeInspector, rows: []volume.Consumer{{Name: "wrong-kind"}}})
+			m = next.(Model)
+			if !m.volumeLoading || strings.Contains(m.volumeDetails("app-data"), "wrong-kind") {
+				t.Fatal("wrong-kind result accepted")
+			}
+			if tc.cancel {
+				m, _ = press(m, tea.KeyEscape, 0)
+				next, _ = m.Update(preview())
+				m = next.(Model)
+				if m.volumePreview != nil {
+					t.Fatal("canceled preview accepted")
+				}
+			} else {
+				next, _ = m.Update(preview())
+				m = next.(Model)
+				if tc.previewErr && !strings.Contains(m.confirmation(), "Discovery failed") {
+					t.Fatal("preview failure not displayed")
+				}
+				m, _ = press(m, tea.KeyEscape, 0)
+			}
+			detail := m.volumeDetails("app-data")
+			if m.volumeName != "app-data" || !strings.Contains(detail, tc.inspectorWant) || strings.Contains(detail, "preview-writer") || strings.Contains(detail, "wrong-kind") {
+				t.Fatalf("inspector after preview: %s (volume %q)", detail, m.volumeName)
+			}
+			// A late result from the preview must not change the retained inspector.
+			next, _ = m.Update(volumeResult{job: m.volumeJob - 1, kind: volumeConfirmation, preview: map[string]volumePreview{"app-data": {err: errors.New("stale")}}})
+			m = next.(Model)
+			if !strings.Contains(m.volumeDetails("app-data"), tc.inspectorWant) {
+				t.Fatal("stale preview changed inspector")
+			}
+		})
+	}
+}
+
+func TestPreviewInterruptsInspectorWithoutInventingEmptyResult(t *testing.T) {
+	for _, tc := range []struct {
+		name, prior, want string
+		cancelPreview     bool
+	}{
+		{"first discovery", "", "Press v to discover", false},
+		{"first discovery and cancel preview", "", "Press v to discover", true},
+		{"prior matches", "matches", "previous-reader", false},
+		{"prior empty", "empty", "No containers found", false},
+		{"prior failure", "failure", "Discovery failed", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := volumeModel(t, t.TempDir())
+			w := m.selected.Workflows["backup"]
+			w.Stages[0].Tasks[0].AutoStop = true
+			m.selected.Workflows["backup"] = w
+			inspectorStarted, inspectorCanceled := make(chan struct{}), make(chan struct{})
+			releaseInspector, previewStarted, releasePreview := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			calls := 0
+			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
+				calls++
+				if tc.prior != "" && calls == 1 {
+					switch tc.prior {
+					case "matches":
+						return []volume.Consumer{{Name: "previous-reader", ID: "old", State: "running"}}, nil
+					case "failure":
+						return nil, errors.New("previous failure")
+					default:
+						return nil, nil
+					}
+				}
+				inspectorCall := 1
+				if tc.prior != "" {
+					inspectorCall++
+				}
+				if calls == inspectorCall {
+					close(inspectorStarted)
+					<-ctx.Done()
+					close(inspectorCanceled)
+					<-releaseInspector
+					// A late success must not replace the retained state.
+					return []volume.Consumer{{Name: "stale-reader", ID: "stale", State: "running"}}, nil
+				}
+				close(previewStarted)
+				select {
+				case <-releasePreview:
+					return []volume.Consumer{{Name: "preview-reader", ID: "preview", State: "running"}}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			defer m.volumeDiscovery.close()
+			m, _ = press(m, tea.KeyEnter, 0)
+			if tc.prior != "" {
+				var cmd tea.Cmd
+				m, cmd = press(m, 'v', 0)
+				next, _ := m.Update(cmd())
+				m = next.(Model)
+			}
+			m, inspector := press(m, 'v', 0)
+			<-inspectorStarted
+			if got := m.volumeDetails("app-data"); got != "Discovering containers..." {
+				t.Fatalf("pending discovery: %s", got)
+			}
+			m, preview := press(m, 's', 0)
+			<-inspectorCanceled
+			close(releaseInspector)
+			next, _ := m.Update(inspector())
+			m = next.(Model)
+			if !m.volumeLoading || m.volumeJobKind != volumeConfirmation {
+				t.Fatal("stale inspector result displaced the preview")
+			}
+			<-previewStarted
+			if tc.cancelPreview {
+				m, _ = press(m, tea.KeyEscape, 0)
+				next, _ = m.Update(preview())
+				m = next.(Model)
+			} else {
+				close(releasePreview)
+				next, _ = m.Update(preview())
+				m = next.(Model)
+				m, _ = press(m, tea.KeyEscape, 0)
+			}
+			detail := m.volumeDetails("app-data")
+			if !strings.Contains(detail, tc.want) || strings.Contains(detail, "stale-reader") || strings.Contains(detail, "preview-reader") {
+				t.Fatalf("inspector after interrupted discovery: %s", detail)
+			}
+			if tc.prior == "" && strings.Contains(detail, "No containers found") {
+				t.Fatalf("unknown discovery reported empty: %s", detail)
+			}
+		})
 	}
 }
 

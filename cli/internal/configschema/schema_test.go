@@ -1,5 +1,5 @@
 // Package configschema tests the published configuration contract independently
-// of the runtime loader and without Borg or repository access.
+// and checks selected cases against the runtime loader, without Borg access.
 package configschema
 
 import (
