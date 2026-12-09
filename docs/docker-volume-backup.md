@@ -72,11 +72,13 @@ directory; use a dedicated directory and trusted image. The client-side paths
 above remain for non-Docker operations and are not sent to the helper.
 Provisioning and protecting the remote files is the operator's responsibility.
 The helper uses the daemon host's `/etc/passwd` for SSH's numeric-user lookup.
-For each volume task Cairn captures the selected Docker context or `DOCKER_HOST`
-before discovery and uses it throughout that task, including cleanup. Do not
-edit or replace the context's endpoint or TLS material during a run.
-Context names do not freeze their contents: editing a context during a task can
-redirect later actions, including cleanup. Cairn does not prevent that race.
+For each volume task Cairn captures the selected Docker context name or
+`DOCKER_HOST` before discovery and uses it throughout that task, including
+cleanup. A context name does not freeze its definition: changing its endpoint
+or TLS material can redirect later actions, including cleanup. The operator
+must not edit or replace the context, endpoint, or TLS material during the run
+or recovery; Cairn does not prevent or detect such changes. Selection is per
+volume task, not a workflow-wide lock on Docker configuration.
 Avoid embedding passwords or query credentials in `DOCKER_HOST`; such endpoints
 are rejected. Configure Docker transport authentication separately.
 
@@ -198,7 +200,8 @@ or `docker_host_sha256` when `DOCKER_HOST` selected the endpoint. The hash is
 over the exact `DOCKER_HOST` value and is not a connection string. Compare it
 locally with `printf %s "$DOCKER_HOST" | sha256sum` without printing credentials.
 The context name does not prove its configuration is unchanged: verify its
-endpoint and authentication before acting. Older or incomplete markers may not
+endpoint and authentication before acting, and keep them unchanged throughout
+recovery. Older or incomplete markers may not
 record either field. In that case establish the original daemon independently;
 do not assume the currently selected context is the correct one.
 
