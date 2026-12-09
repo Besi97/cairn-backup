@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -187,11 +186,8 @@ esac
 	}
 }
 
-func TestDiscoverRejectsRemoteAndInvalidName(t *testing.T) {
+func TestDiscoverRejectsInvalidName(t *testing.T) {
 	t.Setenv("DOCKER_HOST", "tcp://example:2375")
-	if _, err := Discover(context.Background(), "shared"); err == nil || !strings.Contains(err.Error(), "Unix socket") {
-		t.Fatalf("remote host: %v", err)
-	}
 	if _, err := Discover(context.Background(), "-bad"); err == nil {
 		t.Fatal("expected invalid volume name")
 	}

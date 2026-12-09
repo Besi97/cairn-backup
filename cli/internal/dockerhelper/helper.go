@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/dockertarget"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 )
 
@@ -253,26 +254,19 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 			spec.Request.Env[entry.key] = entry.target
 		}
 	}
-	host := os.Getenv("DOCKER_HOST")
-	if host == "" {
-		host = "unix:///var/run/docker.sock"
-	}
-	if spec.Remote == nil && !strings.HasPrefix(host, "unix:///") {
-		return failure, errors.New("Docker helper requires a local Unix socket")
+	if spec.Remote == nil {
+		if err := dockertarget.RequireUnix(ctx); err != nil {
+			return failure, err
+		}
 	}
 	payload, err := json.Marshal(spec.Request)
 	if err != nil || len(payload) > 1024*1024 {
 		return failure, errors.New("invalid Docker helper request")
 	}
-	prefix := []string(nil)
-	if spec.Remote == nil {
-		prefix = []string{"--host", host}
-	}
 	dockerCommand := func(args ...string) *exec.Cmd {
-		return exec.Command("docker", append(append([]string(nil), prefix...), args...)...)
+		return exec.Command("docker", dockertarget.Args(args...)...)
 	}
-	args := append(append([]string(nil), prefix...), "create", "--interactive", "--user",
-		strconv.Itoa(uid)+":"+strconv.Itoa(gid))
+	args := dockertarget.Args("create", "--interactive", "--user", strconv.Itoa(uid)+":"+strconv.Itoa(gid))
 	for _, mount := range spec.Mounts {
 		if !strings.HasPrefix(mount.Source, "/") || !strings.HasPrefix(mount.Destination, "/") ||
 			strings.ContainsAny(mount.Source+mount.Destination, ",\x00\n") {

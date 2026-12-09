@@ -15,6 +15,7 @@ import (
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockertarget"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
 )
@@ -57,6 +58,14 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 const maxStopTargets = 16
 
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
+	if spec.Remote == nil && (spec.AutoStop || len(spec.StopContainers) != 0) {
+		if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+			return borg.Result{Outcome: borg.Failure, ExitCode: -1}, errors.New("Docker helper requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths"), nil
+		}
+		if err := dockertarget.RequireUnix(ctx); err != nil {
+			return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+		}
+	}
 	consumers := make(map[string]volume.Consumer)
 	report := func(kind string, rows []volume.Consumer) {
 		if kind == "paused" {
@@ -120,19 +129,8 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		runErr = errors.New("container stops require a locked workflow")
 		return
 	}
-	host := os.Getenv("DOCKER_HOST")
-	if host == "" {
-		host = "unix:///var/run/docker.sock"
-	}
-	if spec.Remote == nil && (!strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1") {
-		runErr = errors.New("container stops require a trusted local Docker socket")
-		return
-	}
 	dockerCommand := func(args ...string) *exec.Cmd {
-		if spec.Remote == nil {
-			args = append([]string{"--host", host}, args...)
-		}
-		return exec.Command("docker", args...)
+		return exec.Command("docker", dockertarget.Args(args...)...)
 	}
 	record := helperintent.Record{Version: 1, HelperState: "not_created"}
 	var random [16]byte

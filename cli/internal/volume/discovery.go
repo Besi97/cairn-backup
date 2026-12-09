@@ -7,13 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
+	"github.com/Besi97/cairn-backup/cli/internal/dockertarget"
 )
 
 var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
@@ -53,10 +53,7 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 		return nil, errors.New("invalid Docker volume name")
 	}
 	run := func(operation string, args ...string) ([]byte, error) {
-		if host := os.Getenv("DOCKER_HOST"); host != "" && os.Getenv("DOCKER_CONTEXT") == "" {
-			args = append([]string{"--host", host}, args...)
-		}
-		cmd := exec.Command("docker", args...)
+		cmd := exec.Command("docker", dockertarget.Args(args...)...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		// Arbitrary daemon output may contain credentials; don't expose it.

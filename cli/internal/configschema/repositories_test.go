@@ -89,3 +89,21 @@ func TestRepositoryNames(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDockerRemoteSchema(t *testing.T) {
+	schema := loadSchema(t)
+	good := `{location: "user@host:repo", docker_remote: {identity_file: /identity, known_hosts_file: /known, passphrase_file: /pass, keys_dir: /keys, security_dir: /security, cache_dir: /cache, uid: 1000, gid: 1000}}`
+	if err := schema.Validate(repositoryDocument(t, good)); err != nil {
+		t.Fatal(err)
+	}
+	for _, definition := range []string{
+		`{location: "user@host:repo", docker_remote: {}}`,
+		`{location: "user@host:repo", docker_remote: {identity_file: relative, known_hosts_file: /known, passphrase_file: /pass, keys_dir: /keys, security_dir: /security, cache_dir: /cache, uid: 1, gid: 1}}`,
+		`{location: "user@host:repo", docker_remote: {identity_file: /identity, known_hosts_file: /known, passphrase_file: /pass, keys_dir: /keys, security_dir: /security, cache_dir: /cache, uid: -1, gid: 1}}`,
+		`{location: "user@host:repo", docker_remote: {identity_file: /identity, known_hosts_file: /known, passphrase_file: /pass, keys_dir: /keys, security_dir: /security, cache_dir: /cache, uid: 1, gid: 1, extra: true}}`,
+	} {
+		if err := schema.Validate(repositoryDocument(t, definition)); err == nil {
+			t.Errorf("accepted invalid mapping: %s", definition)
+		}
+	}
+}

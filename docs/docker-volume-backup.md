@@ -1,6 +1,6 @@
 # Back up a Docker named volume
 
-Run Cairn on the Docker host with access to its local Unix socket. A Unix
+For a local Docker helper, run Cairn on the Docker host with access to its local Unix socket. A Unix
 socket can be forwarded or mounted from another machine: it does **not** prove
 that Docker resolves bind paths on the same filesystem. Before enabling this
 feature, verify that the daemon is trusted and resolves every repository,
@@ -11,8 +11,49 @@ CLI and the selected Cairn image must be available there. The helper runs with
 the host Cairn process's numeric UID and primary GID; that user must be able to
 read the volume and access the repository and credentials. Supplementary groups
 are not passed to the container; grant access through the primary GID or UID.
-Docker access is
-privileged: only grant it to trusted users.
+Docker access is privileged: only grant it to trusted users.
+
+## Remote Docker context
+
+Docker discovery, `docker_exec`, and volume workflows use the Docker CLI's
+selected context and its normal `DOCKER_CONTEXT` and `DOCKER_HOST` precedence.
+Secure and authenticate the Docker connection and daemon yourself; Cairn does
+not validate Docker's SSH host keys or TLS configuration. Docker access grants
+privileged control of that daemon.
+
+For a helper on a different daemon host, configure `docker_remote` **once on
+the repository**, not on each workflow task. Only SSH Borg repositories are
+supported in this mode. Provision every path on the Docker daemon host; none
+is read from or copied from the Cairn client. Paths must be absolute and must
+exist before the run. Choose a numeric UID and GID that can read the volume,
+credentials and keys and write the security and cache directories.
+
+```yaml
+repositories:
+  backup:
+    location: "backup@example.net:repo"
+    identity_file: /client/ssh-identity  # for ordinary client-side operations
+    passphrase_file: /client/passphrase
+    docker_remote:
+      identity_file: /srv/cairn/identity
+      known_hosts_file: /srv/cairn/known_hosts
+      passphrase_file: /srv/cairn/passphrase
+      keys_dir: /srv/cairn/borg/keys
+      security_dir: /srv/cairn/borg/security
+      cache_dir: /srv/cairn/borg/cache
+      uid: 1000
+      gid: 1000
+```
+
+The helper uses strict host-key verification against the mapped known-hosts
+file and its mapped identity. Persist the Borg keys and security directories
+across runs; the cache can be rebuilt. The image can read all files in the keys
+directory; use a dedicated directory and trusted image. The client-side paths
+above remain for non-Docker operations and are not sent to the helper.
+Provisioning and protecting the remote files is the operator's responsibility.
+The helper uses the daemon host's `/etc/passwd` for SSH's numeric-user lookup.
+Use the same selected context when inspecting retained intents and recovering
+helpers or stopped containers.
 
 ```yaml
 version: 1
@@ -70,7 +111,7 @@ application-level quiescence if required.
 Run `cairn volume consumers application-data` to list attached containers,
 including stopped containers, with their state, mount mode and destination.
 In the TUI, select the volume task and press `v` to discover consumers in its
-inspector. Discovery requires Docker access through a local Unix socket.
+inspector. Discovery requires access to the selected Docker daemon.
 Results are a momentary view, not a lock or consistency guarantee; containers
 and mounts may change immediately afterward. Discovery neither stops containers
 nor prevents backing up a shared volume. A failure does not establish that the
