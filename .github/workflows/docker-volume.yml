@@ -36,6 +36,17 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/cli -run '^TestDockerVolumeConsumers$' | tee "$RUNNER_TEMP/volume-consumers-test.log"
           grep -q '^--- PASS: TestDockerVolumeConsumers ' "$RUNNER_TEMP/volume-consumers-test.log"
+  remote-ssh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+      - name: Build helper image
+        run: docker build --target runtime -t cairn-docker-integration .
       - name: Install remote fixture dependencies
         run: sudo apt-get update && sudo apt-get install -y borgbackup openssh-server
       - name: Test SSH Docker context and SSH Borg repository

@@ -475,7 +475,7 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapper := fmt.Sprintf(`#!/bin/sh
-if [ "$TEST_DOCKER_MODE" = restart ] && [ "$3" = start ] && [ "$4" = '%s' ]; then exit 1; fi
+if [ "$TEST_DOCKER_MODE" = restart ] && [ "$1" = start ] && [ "$2" = '%s' ]; then exit 1; fi
 exec %q "$@"
 `, appID, realDocker)
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(wrapper), 0700); err != nil {
