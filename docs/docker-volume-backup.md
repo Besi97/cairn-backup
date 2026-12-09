@@ -15,6 +15,10 @@ Docker access is privileged: only grant it to trusted users.
 
 ## Remote Docker context
 
+Remote Docker support is experimental: an end-to-end SSH-context backup and
+fresh-volume restore has not yet been verified in CI. Test your own backup and
+restore before relying on it.
+
 Docker discovery, `docker_exec`, and volume workflows use the Docker CLI's
 selected context and its normal `DOCKER_CONTEXT` and `DOCKER_HOST` precedence.
 Secure and authenticate the Docker connection and daemon yourself; Cairn does
