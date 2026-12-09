@@ -264,9 +264,9 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		return failure, errors.New("invalid Docker helper request")
 	}
 	dockerCommand := func(args ...string) *exec.Cmd {
-		return exec.Command("docker", dockertarget.Args(args...)...)
+		return exec.Command("docker", dockertarget.Args(ctx, args...)...)
 	}
-	args := dockertarget.Args("create", "--interactive", "--user", strconv.Itoa(uid)+":"+strconv.Itoa(gid))
+	args := dockertarget.Args(ctx, "create", "--interactive", "--user", strconv.Itoa(uid)+":"+strconv.Itoa(gid))
 	for _, mount := range spec.Mounts {
 		if !strings.HasPrefix(mount.Source, "/") || !strings.HasPrefix(mount.Destination, "/") ||
 			strings.ContainsAny(mount.Source+mount.Destination, ",\x00\n") {
@@ -293,6 +293,11 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 			}
 			return failure, err
 		}
+		target := dockertarget.Selected(ctx)
+		record := helperintent.Record{Version: 1, Helper: name, HelperState: "not_created", DockerContext: target.Context, DockerHostSHA256: target.HostHash}
+		if err := intent.WriteRecord(record); err != nil {
+			return failure, err
+		}
 	} else {
 		name = spec.record.Helper
 	}
@@ -304,7 +309,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	}
 	// Docker's volume mount would silently create a missing named volume.
 	inspect := dockerCommand("volume", "inspect", spec.Volume)
-	inspect.Stdout, inspect.Stderr = io.Discard, diagnostics
+	inspect.Stdout, inspect.Stderr = io.Discard, io.Discard
 	if err := borg.RunOwnedProcess(ctx, inspect); err != nil {
 		clearErr := clear()
 		if borg.IsCancellation(err) {
@@ -323,7 +328,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		}
 	}
 	create := exec.Command("docker", args...)
-	create.Stdout, create.Stderr = io.Discard, diagnostics
+	create.Stdout, create.Stderr = io.Discard, io.Discard
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
 		// Docker may have created the container even if the client lost contact.
 		err = errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
@@ -333,7 +338,9 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		return failure, err
 	}
 	start := dockerCommand("start", "--attach", "--interactive", name)
-	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, diagnostics
+	// Helper diagnostics use stdout. Docker CLI stderr can contain daemon-host
+	// mount and credential paths and must not be forwarded.
+	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, io.Discard
 	runErr := borg.RunOwnedProcess(ctx, start)
 	interrupted := ctx.Err() != nil && borg.IsCancellation(runErr)
 	// Removal has an independent deadline even after the workflow is cancelled.
@@ -341,7 +348,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	defer cancel()
 	var status bytes.Buffer
 	inspectState := dockerCommand("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", name)
-	inspectState.Stdout, inspectState.Stderr = &status, diagnostics
+	inspectState.Stdout, inspectState.Stderr = &status, io.Discard
 	statusErr := borg.RunOwnedProcess(cleanupCtx, inspectState)
 	fields := strings.Fields(status.String())
 	code := -1
@@ -351,7 +358,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		statusErr = errors.New("Docker helper did not report a completed state")
 	}
 	remove := dockerCommand("rm", "--force", name)
-	remove.Stdout, remove.Stderr = io.Discard, diagnostics
+	remove.Stdout, remove.Stderr = io.Discard, io.Discard
 	if err := borg.RunOwnedProcess(cleanupCtx, remove); err != nil {
 		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
 		result, primary := helperOutcome(code, statusErr, runErr, interrupted)

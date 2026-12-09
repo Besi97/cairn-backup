@@ -24,7 +24,7 @@ func run() int {
 	ctx, stop := signalContext()
 	defer stop()
 	if len(os.Args) == 2 && os.Args[1] == "__docker-volume-helper" {
-		return dockerhelper.RunInside(ctx, os.Stdin, os.Stderr)
+		return dockerhelper.RunInside(ctx, os.Stdin, os.Stdout)
 	}
 	return cli.Run(ctx, os.Args[1:], os.Stdout, os.Stderr, version)
 }

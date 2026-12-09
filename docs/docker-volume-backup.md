@@ -69,8 +69,9 @@ directory; use a dedicated directory and trusted image. The client-side paths
 above remain for non-Docker operations and are not sent to the helper.
 Provisioning and protecting the remote files is the operator's responsibility.
 The helper uses the daemon host's `/etc/passwd` for SSH's numeric-user lookup.
-Use the same selected context when inspecting retained intents and recovering
-helpers or stopped containers.
+For each volume task Cairn captures the selected Docker context or `DOCKER_HOST`
+before discovery and uses it throughout that task, including cleanup. Do not
+edit or replace the context's endpoint or TLS material during a run.
 
 ```yaml
 version: 1
@@ -184,6 +185,15 @@ name. For configured stop targets, a version 1 JSON marker also records the
 helper name and lifecycle and the resolved container IDs and states. An
 inaccessible, empty or incomplete marker may not identify all affected
 containers. Never treat a partial name or ID as an identity.
+
+New records also contain `docker_context` when a named context was selected,
+or `docker_host_sha256` when `DOCKER_HOST` selected the endpoint. The hash is
+over the exact `DOCKER_HOST` value and is not a connection string. Compare it
+locally with `printf %s "$DOCKER_HOST" | sha256sum` without printing credentials.
+The context name does not prove its configuration is unchanged: verify its
+endpoint and authentication before acting. Older or incomplete markers may not
+record either field. In that case establish the original daemon independently;
+do not assume the currently selected context is the correct one.
 
 States `stop_requested` and `restart_requested` mean the result is unknown,
 not that the action succeeded or failed. `stopped` means Cairn recorded a

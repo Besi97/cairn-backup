@@ -42,6 +42,7 @@ func TestInspectCancellationIntentClear(t *testing.T) {
 			t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
 			t.Setenv("TEST_STATE", filepath.Join(dir, "state", "cairn-helper-intents"))
 			t.Setenv("TEST_FAIL_CLEAR", strconv.FormatBool(failClear))
+			t.Setenv("TEST_READY", filepath.Join(dir, "ready"))
 			script := `#!/bin/sh
 if [ "$3" != volume ]; then exit 2; fi
 if [ "$TEST_FAIL_CLEAR" = true ]; then
@@ -49,7 +50,7 @@ if [ "$TEST_FAIL_CLEAR" = true ]; then
     rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
   done
 fi
-printf 'helper-started\n' >&2
+touch "$TEST_READY"
 exec sleep 30
 `
 			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
@@ -75,11 +76,16 @@ exec sleep 30
 				result, err := Run(ctx, spec, output)
 				done <- response{result, err}
 			}()
-			select {
-			case <-output.ready:
-				cancel()
-			case <-time.After(10 * time.Second):
-				t.Fatal("volume inspection did not start")
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				if _, err := os.Stat(filepath.Join(dir, "ready")); err == nil {
+					cancel()
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("volume inspection did not start")
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 			select {
 			case got := <-done:
@@ -133,7 +139,7 @@ case "$3" in
   volume|create) exit 0 ;;
   start)
     if [ "$TEST_WAIT" = 1 ]; then
-      printf 'helper-started\n' >&2
+      printf 'helper-started\n'
       exec sleep 30
     fi
     exit 2 ;;

@@ -92,6 +92,7 @@ func TestDockerVolumeInspectCancellationReportsIntentError(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
 	t.Setenv("TEST_STATE", filepath.Join(base, "state", "cairn-helper-intents"))
+	t.Setenv("TEST_READY", filepath.Join(base, "inspect-ready"))
 	t.Setenv("DOCKER_HOST", "unix:///test.sock")
 	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 	t.Setenv("PATH", base+":"+os.Getenv("PATH"))
@@ -100,7 +101,7 @@ if [ "$3" != volume ]; then exit 2; fi
 for marker in "$TEST_STATE"/*.intent; do
   rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
 done
-printf 'INSPECT-READY\n' >&2
+touch "$TEST_READY"
 exec sleep 30
 `
 	if err := os.WriteFile(filepath.Join(base, "docker"), []byte(script), 0700); err != nil {
@@ -124,9 +125,21 @@ workflows:
 	}
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
+	go func() {
+		for {
+			if _, err := os.Stat(filepath.Join(base, "inspect-ready")); err == nil {
+				cancel(cancellation.Signal(syscall.SIGINT))
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+	}()
 	var stdout, stderr bytes.Buffer
-	code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout,
-		cancelOnText{&stderr, "INSPECT-READY", func() { cancel(cancellation.Signal(syscall.SIGINT)) }}, "test")
+	code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test")
 	if code != 130 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "remove helper intent") {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 	}

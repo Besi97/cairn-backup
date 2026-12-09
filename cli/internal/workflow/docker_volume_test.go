@@ -102,7 +102,7 @@ func TestInterruptedBackupWithRestartFailure(t *testing.T) {
 	script := fmt.Sprintf(`#!/bin/sh
 case "$3" in
  inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
- start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null; echo ready >&2; exec sleep 30 ;;
+ start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null; echo ready; exec sleep 30 ;;
 esac
 exit 0
 `, id, id)

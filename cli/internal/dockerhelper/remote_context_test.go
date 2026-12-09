@@ -28,6 +28,10 @@ func TestRemoteContextSelection(t *testing.T) {
 if [ "$DOCKER_CONTEXT" != selected ] || [ "$1" = --host ]; then
   echo "$*" >> "$WRONG_LOG"; exit 3
 fi
+if [ "$1" = --context ]; then
+  [ "$2" = selected ] || { echo "$*" >> "$WRONG_LOG"; exit 3; }
+  shift 2
+fi
 echo "$*" >> "$TARGET_LOG"
 case "$1" in
 volume) exit 0 ;;

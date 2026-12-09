@@ -58,6 +58,10 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 const maxStopTargets = 16
 
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
+	ctx, err := dockertarget.Capture(ctx)
+	if err != nil {
+		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+	}
 	if spec.Remote == nil && (spec.AutoStop || len(spec.StopContainers) != 0) {
 		if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
 			return borg.Result{Outcome: borg.Failure, ExitCode: -1}, errors.New("Docker helper requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths"), nil
@@ -130,9 +134,11 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		return
 	}
 	dockerCommand := func(args ...string) *exec.Cmd {
-		return exec.Command("docker", dockertarget.Args(args...)...)
+		return exec.Command("docker", dockertarget.Args(ctx, args...)...)
 	}
 	record := helperintent.Record{Version: 1, HelperState: "not_created"}
+	record.DockerContext = dockertarget.Selected(ctx).Context
+	record.DockerHostSHA256 = dockertarget.Selected(ctx).HostHash
 	var random [16]byte
 	if _, runErr = rand.Read(random[:]); runErr != nil {
 		return
@@ -146,7 +152,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		}
 		var out bytes.Buffer
 		cmd := dockerCommand("inspect", "--format", "{{.Id}} {{.State.Running}}", target)
-		cmd.Stdout, cmd.Stderr = &out, diagnostics
+		cmd.Stdout, cmd.Stderr = &out, io.Discard
 		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 			runErr = fmt.Errorf("inspect stop target: %w", runErr)
 			if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
@@ -202,7 +208,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout)
 			cmd := dockerCommand("start", target.ID)
-			cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
+			cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 			err := borg.RunOwnedProcess(cleanupCtx, cmd)
 			cancel()
 			if err != nil {
@@ -243,7 +249,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 		if spec.AutoStop {
 			var out bytes.Buffer
 			cmd := dockerCommand("inspect", "--format", "{{.State.Running}} {{.State.Paused}}", target.ID)
-			cmd.Stdout, cmd.Stderr = &out, diagnostics
+			cmd.Stdout, cmd.Stderr = &out, io.Discard
 			if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 				runErr = fmt.Errorf("recheck stop target: %w", runErr)
 				if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
@@ -272,7 +278,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			return
 		}
 		cmd := dockerCommand("stop", target.ID)
-		cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
+		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
 			runErr = errors.Join(fmt.Errorf("stop container %s: %w", target.ID, runErr), helperintent.ErrRecoveryRequired)
 			if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {

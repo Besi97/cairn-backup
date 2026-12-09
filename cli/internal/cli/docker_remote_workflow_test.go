@@ -26,6 +26,7 @@ func TestRemoteDockerWorkflowEndpoint(t *testing.T) {
 			id := strings.Repeat("a", 64)
 			script := fmt.Sprintf(`#!/bin/sh
 [ "$DOCKER_CONTEXT" = selected ] && [ "$DOCKER_HOST" = unix:///wrong-daemon.sock ] && [ "$1" != --host ] || exit 99
+if [ "$1" = --context ]; then [ "$2" = selected ] || exit 99; shift 2; fi
 printf '%%s\n' "$*" >> "$DOCKER_TEST_LOG"
 case "$1" in
   volume|create|rm|stop|exec) exit 0 ;;

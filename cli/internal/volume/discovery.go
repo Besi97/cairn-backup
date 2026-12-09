@@ -52,8 +52,12 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 	if !validName.MatchString(name) {
 		return nil, errors.New("invalid Docker volume name")
 	}
+	ctx, err := dockertarget.Capture(ctx)
+	if err != nil {
+		return nil, err
+	}
 	run := func(operation string, args ...string) ([]byte, error) {
-		cmd := exec.Command("docker", dockertarget.Args(args...)...)
+		cmd := exec.Command("docker", dockertarget.Args(ctx, args...)...)
 		var out bytes.Buffer
 		cmd.Stdout = &out
 		// Arbitrary daemon output may contain credentials; don't expose it.

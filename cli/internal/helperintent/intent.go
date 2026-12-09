@@ -279,10 +279,12 @@ type Intent struct {
 // Record is an operator-readable snapshot. A requested action is deliberately
 // not proof of its result; interrupted actions always require investigation.
 type Record struct {
-	Version     int      `json:"version"`
-	Helper      string   `json:"helper"`
-	HelperState string   `json:"helper_state"`
-	Targets     []Target `json:"targets"`
+	Version          int      `json:"version"`
+	Helper           string   `json:"helper"`
+	HelperState      string   `json:"helper_state"`
+	Targets          []Target `json:"targets"`
+	DockerContext    string   `json:"docker_context,omitempty"`
+	DockerHostSHA256 string   `json:"docker_host_sha256,omitempty"`
 }
 
 type Target struct {
