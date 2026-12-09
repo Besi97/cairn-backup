@@ -488,7 +488,16 @@ func TestDockerVolumeBackupRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	wrapper := fmt.Sprintf(`#!/bin/sh
-if [ "$TEST_DOCKER_MODE" = restart ] && [ "$1" = start ] && [ "$2" = '%s' ]; then exit 1; fi
+should_fail() {
+  while :; do
+    case "$1" in --context|--host) shift 2 ;; --context=*|--host=*) shift ;; *) break ;; esac
+  done
+  [ "$TEST_DOCKER_MODE" = restart ] && [ "$1" = start ] && [ "$2" = '%s' ]
+}
+if should_fail "$@"; then
+  : > "$TEST_RESTART_INJECTED"
+  exit 1
+fi
 exec %q "$@"
 `, appID, realDocker)
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(wrapper), 0700); err != nil {
@@ -496,6 +505,7 @@ exec %q "$@"
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("TEST_DOCKER_MODE", "restart")
+	t.Setenv("TEST_RESTART_INJECTED", filepath.Join(base, "restart-injected"))
 	if err := os.WriteFile(path, []byte(strings.Replace(config, "archive_name: test", "archive_name: restart-failure", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -503,6 +513,9 @@ exec %q "$@"
 	stderr.Reset()
 	if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
 		t.Fatal("restart failure unexpectedly succeeded")
+	}
+	if _, err := os.Stat(filepath.Join(base, "restart-injected")); err != nil {
+		t.Fatalf("restart failure was not injected: %v", err)
 	}
 	assertPaused()
 	for _, tc := range []struct{ name, state string }{{app, "false"}, {worker, "true"}, {stopped, "false"}} {

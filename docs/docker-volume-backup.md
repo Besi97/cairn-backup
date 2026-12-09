@@ -75,6 +75,10 @@ The helper uses the daemon host's `/etc/passwd` for SSH's numeric-user lookup.
 For each volume task Cairn captures the selected Docker context or `DOCKER_HOST`
 before discovery and uses it throughout that task, including cleanup. Do not
 edit or replace the context's endpoint or TLS material during a run.
+Context names do not freeze their contents: editing a context during a task can
+redirect later actions, including cleanup. Cairn does not prevent that race.
+Avoid embedding passwords or query credentials in `DOCKER_HOST`; such endpoints
+are rejected. Configure Docker transport authentication separately.
 
 ```yaml
 version: 1

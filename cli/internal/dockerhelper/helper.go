@@ -256,6 +256,9 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	}
 	if spec.Remote == nil {
 		if err := dockertarget.RequireUnix(ctx); err != nil {
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, err
+			}
 			return failure, err
 		}
 	}

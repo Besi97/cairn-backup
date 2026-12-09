@@ -60,14 +60,22 @@ const maxStopTargets = 16
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
 	ctx, err := dockertarget.Capture(ctx)
 	if err != nil {
-		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+		outcome := borg.Failure
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			outcome = borg.Interrupted
+		}
+		return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
 	}
 	if spec.Remote == nil && (spec.AutoStop || len(spec.StopContainers) != 0) {
 		if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
 			return borg.Result{Outcome: borg.Failure, ExitCode: -1}, errors.New("Docker helper requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths"), nil
 		}
 		if err := dockertarget.RequireUnix(ctx); err != nil {
-			return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+			outcome := borg.Failure
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				outcome = borg.Interrupted
+			}
+			return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
 		}
 	}
 	consumers := make(map[string]volume.Consumer)
