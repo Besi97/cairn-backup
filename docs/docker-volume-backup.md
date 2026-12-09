@@ -19,6 +19,9 @@ Remote Docker support is experimental. CI exercises an SSH context and a
 separate SSH Borg endpoint on a single Linux runner, including a fresh-volume
 restore; it does not cover every multi-host setup. Test your own backup and
 restore before relying on it.
+The client and daemon share the runner filesystem in this fixture, so it does
+not prove filesystem separation or that daemon-host paths are inaccessible
+from the client.
 
 The remote integration fixture in `cli/scripts/test-remote-docker.sh` is intended
 for a disposable Linux CI runner with a local Docker daemon, Borg, OpenSSH

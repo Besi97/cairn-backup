@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// The fixture supplies daemon-host files independently of Cairn's client
-// configuration. Docker itself reaches the daemon using its SSH context.
+// The daemon-host files are provisioned independently of Cairn's configuration,
+// but are also visible to the client on this single-runner fixture.
 func TestRemoteDockerRealBackupRestore(t *testing.T) {
 	base, repo, image := os.Getenv("CAIRN_REMOTE_FIXTURE"), os.Getenv("CAIRN_REMOTE_REPOSITORY"), os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
 	if base == "" || repo == "" || image == "" {
@@ -78,7 +78,9 @@ workflows:
 	// endpoint. Root preserves the archived volume root's ownership.
 	rsh := "ssh -i /fixture/borg-client -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/fixture/borg-known"
 	docker("run", "--rm", "--user", "0:0", "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=integration-only passphrase", "--env", "BORG_RSH="+rsh,
-		"--mount", "type=bind,src="+base+",dst=/fixture,readonly", "--mount", "type=volume,src="+restored+",dst=/restore",
+		"--mount", "type=bind,src="+filepath.Join(base, "borg-client")+",dst=/fixture/borg-client,readonly",
+		"--mount", "type=bind,src="+filepath.Join(base, "borg-known")+",dst=/fixture/borg-known,readonly",
+		"--mount", "type=volume,src="+restored+",dst=/restore",
 		"--workdir", "/restore", "--entrypoint", "borg", image, "extract", repo+"::test")
 	if got := docker("run", "--rm", "--mount", "type=volume,src="+restored+",dst=/data,readonly", "alpine:3.22", "cat", "/data/payload"); got != "remote payload\n" {
 		t.Fatalf("restored contents: %q", got)
