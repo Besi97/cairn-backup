@@ -19,6 +19,18 @@ Remote Docker support is experimental: an end-to-end SSH-context backup and
 fresh-volume restore has not yet been verified in CI. Test your own backup and
 restore before relying on it.
 
+The remote integration fixture in `cli/scripts/test-remote-docker.sh` is intended
+for a disposable Linux CI runner with a local Docker daemon, Borg, OpenSSH
+server, Python, and passwordless sudo. It generates separate short-lived SSH
+keys and host keys for a loopback Docker context and a Borg repository reachable
+from the Docker bridge. The Borg listener binds all interfaces; run it only on
+an isolated runner. Docker SSH access grants host-level control. The fixture
+stores credentials under a temporary directory, does not upload them, and stops
+its SSH servers and removes the directory on exit. The Docker client verifies
+the generated Docker host key; the helper separately verifies the Borg host key,
+including a negative mismatch test. `make remote-docker-integration-test`
+requires the fixture variables and fails if the test is skipped.
+
 Docker discovery, `docker_exec`, and volume workflows use the Docker CLI's
 selected context and its normal `DOCKER_CONTEXT` and `DOCKER_HOST` precedence.
 Secure and authenticate the Docker connection and daemon yourself; Cairn does

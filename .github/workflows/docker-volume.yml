@@ -36,3 +36,10 @@ jobs:
           set -o pipefail
           go test -count=1 -v ./internal/cli -run '^TestDockerVolumeConsumers$' | tee "$RUNNER_TEMP/volume-consumers-test.log"
           grep -q '^--- PASS: TestDockerVolumeConsumers ' "$RUNNER_TEMP/volume-consumers-test.log"
+      - name: Install remote fixture dependencies
+        run: sudo apt-get update && sudo apt-get install -y borgbackup openssh-server
+      - name: Test SSH Docker context and SSH Borg repository
+        working-directory: cli
+        env:
+          CAIRN_DOCKER_TEST_IMAGE: cairn-docker-integration
+        run: bash scripts/test-remote-docker.sh

@@ -2,7 +2,7 @@ GO ?= go
 VERSION ?= dev
 GOVULNCHECK_VERSION := v1.9.0
 
-.PHONY: build fmt fmt-check vet test integration-test docker-integration-test security check cross-build release release-check
+.PHONY: build fmt fmt-check vet test integration-test docker-integration-test remote-docker-integration-test security check cross-build release release-check
 
 build:
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "-X main.version=$(VERSION)" -o bin/cairn ./cmd/cairn
@@ -38,6 +38,12 @@ docker-integration-test:
 	}; \
 	run_test TestRealBorgDockerPreparation ./internal/cli; \
 	run_test TestDockerExecRealContainer ./internal/workflow
+
+remote-docker-integration-test:
+	@test -n "$(CAIRN_REMOTE_FIXTURE)" -a -n "$(CAIRN_REMOTE_REPOSITORY)" -a -n "$(CAIRN_DOCKER_TEST_IMAGE)" || { echo "remote fixture, repository and image are required" >&2; exit 1; }
+	@set -e; output=$$(mktemp); trap 'rm -f "$$output"' EXIT; \
+	if ! CAIRN_REMOTE_REQUIRED=1 $(GO) test -count=1 -v -run '^TestRemoteDockerRealBackupRestore$$' ./internal/cli > "$$output" 2>&1; then cat "$$output"; exit 1; fi; \
+	cat "$$output"; grep -q '^--- PASS: TestRemoteDockerRealBackupRestore ' "$$output" || { echo "remote test missing or skipped" >&2; exit 1; }
 
 security:
 	$(GO) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
