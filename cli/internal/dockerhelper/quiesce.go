@@ -57,6 +57,18 @@ func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (resu
 const maxStopTargets = 16
 
 func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
+	if err := spec.validateSource(); err != nil {
+		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+	}
+	if spec.BindSource != "" {
+		if err := checkRecursiveReadOnly(ctx); err != nil {
+			outcome := borg.Failure
+			if borg.IsCancellation(err) {
+				outcome = borg.Interrupted
+			}
+			return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
+		}
+	}
 	consumers := make(map[string]volume.Consumer)
 	report := func(kind string, rows []volume.Consumer) {
 		if kind == "paused" {
@@ -65,7 +77,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			}
 		}
 		if observe, ok := ctx.Value(targetsObserverKey{}).(func(AutoStopEvent)); ok {
-			observe(AutoStopEvent{Volume: spec.Volume, Kind: kind, Consumers: rows})
+			observe(AutoStopEvent{Volume: spec.Source(), Kind: kind, Consumers: rows})
 		}
 	}
 	if spec.AutoStop {
@@ -78,7 +90,7 @@ func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, resta
 			runErr = errors.New("container stops require a locked workflow and trusted local Docker socket")
 			return
 		}
-		rows, err := volume.Discover(ctx, spec.Volume)
+		rows, err := volume.Discover(ctx, spec.Source())
 		if err != nil {
 			runErr = fmt.Errorf("discover stop targets: %w", err)
 			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {

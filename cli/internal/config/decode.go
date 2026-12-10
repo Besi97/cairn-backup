@@ -191,7 +191,7 @@ var knownFields = map[string]bool{
 	"location": true, "passphrase": true, "passphrase_file": true, "identity_file": true,
 	"cron": true, "timezone": true, "stages": true, "on_failure": true, "finally": true, "tasks": true, "type": true, "repository": true,
 	"program": true, "args": true, "timeout_seconds": true, "container": true,
-	"archive_prefix": true, "archive_name": true, "source_root": true, "sources": true,
+	"archive_prefix": true, "archive_name": true, "source_root": true, "sources": true, "bind_source": true,
 	"exclude": true, "lock_wait": true, "keep_within": true, "keep_secondly": true,
 	"keep_minutely": true, "keep_hourly": true, "keep_daily": true, "keep_weekly": true,
 	"keep_monthly": true, "keep_yearly": true, "verify_data": true,

@@ -1,9 +1,9 @@
-# Back up a Docker named volume
+# Back up a Docker volume or bind directory
 
 Run Cairn on the Docker host with access to its local Unix socket. A Unix
 socket can be forwarded or mounted from another machine: it does **not** prove
 that Docker resolves bind paths on the same filesystem. Before enabling this
-feature, verify that the daemon is trusted and resolves every repository,
+feature, verify that the daemon is trusted and resolves every bind source, repository,
 credential, and client-state path to the same host files, then explicitly set
 `CAIRN_DOCKER_TRUST_SHARED_PATHS=1` for Cairn. Do not set it for a forwarded
 socket or an unverified Docker Desktop/remote daemon. The Docker
@@ -33,7 +33,14 @@ workflows:
             stop_containers: ["application", "worker"]
 ```
 
-Use an existing named volume. By default the helper uses the official
+Use an existing named volume, or replace `volume` with
+`bind_source: /srv/application/data`. Exactly one is required. Bind sources
+must be existing absolute directories, without symlink components (including
+parent directories), commas or newlines. Relative paths and `~` are not expanded.
+Missing paths are rejected, not created. Symlinks inside the directory retain
+normal Borg semantics: links are archived, not followed.
+
+By default the helper uses the official
 `ghcr.io/besi97/cairn-backup:v<VERSION>` image matching the running Cairn
 release, never `latest`. Development or unversioned builds must set `image`
 explicitly. Set `image` to override the default with a trusted compatible
@@ -41,14 +48,23 @@ Cairn image, including a digest-pinned image; it must support the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. The
 same stage may contain at most one Docker volume task; use separate stages.
-The volume root is archived as `.`; no other workflow tasks are sent to the helper.
-The volume is mounted read-only, without a staging copy. Optionally,
+The source root is archived as `.`; no other workflow tasks are sent to the helper.
+The source is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
 Alternatively set `auto_stop: true` instead of `stop_containers` to discover
-running, unpaused consumers of the selected volume at execution time, including
+running, unpaused consumers of the selected source at execution time, including
 read-only mounts. Consumers observed paused during discovery or the final
 recheck are reported and skipped; the backup continues. The default is not to
 stop any containers.
+
+Bind backups require Docker CLI and Engine 25+, API 1.44+, and a Linux daemon
+kernel 5.12+. Cairn checks the selected daemon before discovery or stops and
+rejects unsupported or unverifiable versions (including an older
+`DOCKER_API_VERSION` override). Read-only bind mounts in these helpers use
+`bind-recursive=readonly,bind-propagation=rprivate`: existing submounts are
+included read-only, never silently writable or omitted. Docker/runtime rejection
+fails the task with normal cleanup; version checks cannot prove runtime support.
+Named-volume tasks retain their existing compatibility and mount behavior.
 Names are resolved once to Docker IDs. Cairn skips containers observed stopped
 and attempts to restart only those whose stop request succeeded. Restart
 and helper removal are task cleanup, even after failure or cancellation; a
@@ -69,6 +85,12 @@ application-level quiescence if required.
 
 Run `cairn volume consumers application-data` to list attached containers,
 including stopped containers, with their state, mount mode and destination.
+For a bind directory, use `cairn volume consumers --bind-source /srv/application/data`.
+Bind discovery includes mounts of the directory, its parents and its children
+(including file mounts), but not similarly named siblings. Relevant daemon
+source paths must be accessible through the same shared filesystem and have no
+symlink components; an overlapping alias is rejected rather than silently followed.
+Unrelated inaccessible paths do not fail discovery.
 In the TUI, select the volume task and press `v` to discover consumers in its
 inspector. Discovery requires Docker access through a local Unix socket.
 Results are a momentary view, not a lock or consistency guarantee; containers
@@ -95,6 +117,13 @@ atomically prevent deletion and recreation between inspection and creation.
 **Operators must not remove, prune, or recreate the selected volume during
 backup.** If they do, the backup can contain an empty or wrong volume. Cairn
 does not prevent this race.
+
+Bind path checks also cannot prevent replacement, removal or symlink changes
+between validation, discovery and mounting. `--mount` rejects a missing
+daemon-side source rather than creating it, but it does not make validation
+atomic. Keep source paths stable and coordinate outside writers and Docker
+state changes for the entire task. The shared-path trust requirement applies
+to the source directory too; remote contexts are not supported.
 
 Local repositories are mounted read-write. Passphrase files and SSH identity
 files are mounted read-only. SSH repositories require `identity_file` and the

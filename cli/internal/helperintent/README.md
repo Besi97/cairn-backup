@@ -4,9 +4,10 @@ Workflow and agent entry points check durable markers, and the
 `docker_volume_backup` task starts a guarded helper.
 
 The workflow task is `docker_volume_backup`, with `repository`,
-`volume`, `image`, and the existing backup archive naming, exclusion and
-`lock_wait` options, and optional explicit `stop_containers`. It backs up the root of one named volume, mounted read-only
-at a fixed helper path. The host passes only the selected prepared backup
+exactly one of `volume` or `bind_source`, `image`, and the existing backup archive
+naming, exclusion and `lock_wait` options, and optional explicit `stop_containers`
+or `auto_stop`. It backs up the root of one named volume or existing bind
+directory, mounted read-only at a fixed helper path. The host passes only the selected prepared backup
 operation, not the workflow or its other tasks, to the short-lived Cairn image.
 The normal workflow and Borg repository locks remain authoritative.
 

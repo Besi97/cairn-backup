@@ -225,11 +225,12 @@
     "dockerVolumeBackupTask": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "repository", "volume"],
+      "required": ["type", "repository"],
       "properties": {
         "type": { "const": "docker_volume_backup" },
         "repository": { "$ref": "#/$defs/nonemptyString" },
         "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
+        "bind_source": { "type": "string", "pattern": "^/[^,\u0000\\r\\n]*$", "description": "Existing absolute directory on the trusted shared Docker host filesystem. Requires Docker CLI/Engine 25+, API 1.44+, Linux daemon kernel 5.12+ and strict recursive read-only support. Symlink path components are rejected; contents use normal Borg symlink semantics." },
         "stop_containers": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" }, "description": "Explicit containers to stop; attempt restart after a successful stop request. Coordinate external state changes: checks and stops are not atomic." },
         "auto_stop": { "type": "boolean", "description": "Stop running consumers discovered at execution time; skip those observed paused. Coordinate external state changes: checks and stops are not atomic." },
         "image": { "$ref": "#/$defs/nonemptyString", "description": "Trusted compatible Cairn helper image. Defaults to the official image tagged with the running release version; set explicitly for development builds or a custom image or digest." },
@@ -239,6 +240,7 @@
         "lock_wait": { "$ref": "#/$defs/lockWait" }
       },
       "oneOf": [{ "required": ["archive_prefix"] }, { "required": ["archive_name"] }],
+      "allOf": [{ "oneOf": [{ "required": ["volume"] }, { "required": ["bind_source"] }] }],
       "not": { "required": ["stop_containers", "auto_stop"], "properties": { "auto_stop": { "const": true } } }
     },
     "backupTask": {

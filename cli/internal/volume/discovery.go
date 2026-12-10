@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -44,13 +45,23 @@ func (e *DockerError) Error() string {
 func (e *DockerError) Unwrap() error { return e.Err }
 
 // Discover returns one row per matching mount, including stopped containers.
+// An absolute name selects overlapping bind sources; otherwise it is a volume.
 func Discover(ctx context.Context, name string) ([]Consumer, error) {
 	return discover(ctx, name, borg.RunOwnedProcess)
 }
 
 func discover(ctx context.Context, name string, runOwned func(context.Context, *exec.Cmd) error) ([]Consumer, error) {
-	if !validName.MatchString(name) {
+	bind := filepath.IsAbs(name)
+	if !bind && !validName.MatchString(name) {
 		return nil, errors.New("invalid Docker volume name")
+	}
+	if bind {
+		if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+			return nil, errors.New("bind discovery requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying shared host paths")
+		}
+		if err := BindDirectory(name); err != nil {
+			return nil, err
+		}
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
@@ -71,10 +82,14 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 		}
 		return out.Bytes(), nil
 	}
-	if _, err := run("inspect Docker volume", "volume", "inspect", name); err != nil {
-		return nil, err
+	listArgs := []string{"ps", "-aq", "--no-trunc"}
+	if !bind {
+		if _, err := run("inspect Docker volume", "volume", "inspect", name); err != nil {
+			return nil, err
+		}
+		listArgs = append(listArgs, "--filter", "volume="+name)
 	}
-	ids, err := run("list Docker containers", "ps", "-aq", "--no-trunc", "--filter", "volume="+name)
+	ids, err := run("list Docker containers", listArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -97,8 +112,8 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 				Paused  bool
 			}
 			Mounts []struct {
-				Type, Name, Destination string
-				RW                      bool
+				Type, Name, Source, Destination string
+				RW                              bool
 			}
 		}
 		if err := json.Unmarshal(data, &containers); err != nil || len(containers) != len(batch) {
@@ -106,7 +121,20 @@ func discover(ctx context.Context, name string, runOwned func(context.Context, *
 		}
 		for _, c := range containers {
 			for _, mount := range c.Mounts {
-				if mount.Type == "volume" && mount.Name == name {
+				matches := !bind && mount.Type == "volume" && mount.Name == name
+				if bind && mount.Type == "bind" {
+					// Resolve only to establish relevance. Reject aliases rather
+					// than silently comparing their canonical targets. Unrelated
+					// inaccessible paths must not make discovery fail.
+					resolved, _ := filepath.EvalSymlinks(mount.Source)
+					matches = Overlap(name, mount.Source) || (resolved != "" && Overlap(name, resolved))
+					if matches {
+						if err := bindPath(mount.Source, false); err != nil {
+							return nil, errors.New("overlapping Docker bind source is inaccessible or has symlink components")
+						}
+					}
+				}
+				if matches {
 					mode := "read-only"
 					if mount.RW {
 						mode = "read-write"

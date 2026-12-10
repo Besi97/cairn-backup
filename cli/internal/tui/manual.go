@@ -228,8 +228,12 @@ func (m Model) confirmation() string {
 				}
 				rows = append(rows, fmt.Sprintf("  %d. %s; timeout %s)", j+1, kind, task.Command.Timeout))
 			} else if task.Docker != nil {
-				rows = append(rows, fmt.Sprintf("  %d. docker_volume_backup → %s\nVolume: %s · Image: %s\n%s",
-					j+1, config.DisplayText(task.Repository), config.DisplayText(task.Docker.Volume),
+				label := "Volume"
+				if task.Docker.BindSource != "" {
+					label = "Bind source"
+				}
+				rows = append(rows, fmt.Sprintf("  %d. docker_volume_backup → %s\n%s: %s · Image: %s\n%s",
+					j+1, config.DisplayText(task.Repository), label, config.DisplayText(task.Docker.Source()),
 					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
 					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
 				if len(task.Docker.StopContainers) > 0 {
@@ -241,7 +245,7 @@ func (m Model) confirmation() string {
 				}
 				if task.Docker.AutoStop {
 					text := "Discovering current matches..."
-					if p, ok := m.volumePreview[task.Docker.Volume]; ok {
+					if p, ok := m.volumePreview[task.Docker.Source()]; ok {
 						text = previewTargets(p)
 					}
 					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Containers observed paused at discovery or recheck are skipped. Successful stop requests are followed by restart attempts during task cleanup.")

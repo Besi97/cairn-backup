@@ -64,6 +64,7 @@ type Task struct {
 	TimeoutSeconds int             `json:"timeout_seconds"`
 	Repository     string          `json:"repository"`
 	Volume         string          `json:"volume"`
+	BindSource     string          `json:"bind_source"`
 	StopContainers []string        `json:"stop_containers"`
 	AutoStop       bool            `json:"auto_stop"`
 	Image          string          `json:"image"`

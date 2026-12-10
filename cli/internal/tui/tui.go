@@ -223,6 +223,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.volumeJob++
 			m.volumeJobKind = volumeInspector
 			m.volumePending, m.volumeLoading = m.selectedTask().Volume, true
+			if m.selectedTask().BindSource != "" {
+				m.volumePending = m.selectedTask().BindSource
+			}
 			m.refresh()
 			return m, m.volumeDiscovery.start(m.volumeJob, m.volumePending)
 		case key.Matches(msg, m.keys.Interrupt):
@@ -263,7 +266,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			for _, stage := range manual.Plan.Stages {
 				for _, task := range stage {
 					if task.Docker != nil && task.Docker.AutoStop {
-						names = append(names, task.Docker.Volume)
+						names = append(names, task.Docker.Source())
 					}
 				}
 			}
