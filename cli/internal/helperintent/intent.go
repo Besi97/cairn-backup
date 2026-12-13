@@ -167,72 +167,92 @@ func open(state string, mkdirAll func(string, os.FileMode) error, openState func
 
 func (s *Store) Close() error { return s.dir.Close() }
 
-func intentName(configID, workflow string) (string, error) {
-	if len(configID) != 64 || workflow == "" {
-		return "", errors.New("missing helper intent identity")
+func isDigest(value string) bool {
+	if len(value) != 2*sha256.Size {
+		return false
 	}
-	if _, err := hex.DecodeString(configID); err != nil {
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func workflowKey(configID, workflow string) (string, error) {
+	if !isDigest(configID) {
 		return "", errors.New("invalid config digest")
 	}
+	if workflow == "" {
+		return "", errors.New("missing helper intent identity")
+	}
 	key := sha256.Sum256([]byte(configID + "\x00" + workflow))
-	return configID + "-" + hex.EncodeToString(key[:]) + ".intent", nil
+	return hex.EncodeToString(key[:]), nil
 }
 
 // CheckWorkflow must run under the workflow lock, even when the current plan
 // no longer contains a helper task.
 func (s *Store) CheckWorkflow(configID, workflow string) error {
-	name, err := intentName(configID, workflow)
+	key, err := workflowKey(configID, workflow)
 	if err != nil {
 		return err
 	}
-	fd, err := syscall.Openat(int(s.dir.Fd()), name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, syscall.ENOENT) {
-		return nil
-	}
-	if err != nil {
-		return &InspectError{Err: err}
-	}
-	syscall.Close(fd)
-	return ErrUncertain
+	return s.check(configID, key)
 }
 
 // CheckConfig fails closed if any helper for this configuration remains
 // uncertain. Call while holding the agent lock, before dispatching work.
 func (s *Store) CheckConfig(configID string) error {
-	if len(configID) != 64 {
+	if !isDigest(configID) {
 		return errors.New("invalid config digest")
 	}
-	if _, err := hex.DecodeString(configID); err != nil {
-		return errors.New("invalid config digest")
-	}
+	return s.check(configID, "")
+}
+
+func (s *Store) check(configID, key string) error {
 	// Open a fresh directory descriptor; ReadDir advances a file offset.
 	fd, err := syscall.Openat(int(s.dir.Fd()), ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return err
+		return &InspectError{Err: err}
 	}
 	dir := os.NewFile(uintptr(fd), "helper-intents")
 	defer dir.Close()
 	names, err := dir.Readdirnames(-1)
 	if err != nil {
-		return err
+		return &InspectError{Err: err}
 	}
 	for _, name := range names {
-		if strings.HasPrefix(name, configID+"-") {
-			return ErrUncertain
+		stem, ok := strings.CutSuffix(name, ".intent")
+		if !ok {
+			continue
 		}
+		markerKey, ok := strings.CutPrefix(stem, configID+"-")
+		if !ok {
+			continue
+		}
+		workflow, helper, perHelper := strings.Cut(markerKey, "-")
+		if !isDigest(workflow) || key != "" && key != workflow || perHelper && !isDigest(helper) {
+			continue
+		}
+		// Legacy markers have no helper digest. Both forms block even if
+		// their contents are empty or incomplete.
+		marker, err := syscall.Openat(fd, name, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
+		if err != nil && !errors.Is(err, syscall.ENOENT) {
+			return &InspectError{Err: err}
+		}
+		if err == nil {
+			syscall.Close(marker)
+		}
+		return ErrUncertain
 	}
 	return nil
 }
 
-// Begin must be called while the workflow lock is held and before starting a
-// helper. configID must be the canonical config digest; helper is a generated,
-// non-secret Docker container name. The returned intent must only be cleared
-// after Docker confirms that the helper no longer exists.
+// Begin reserves one helper exclusively, even when siblings begin concurrently.
+// The caller must hold the workflow lock and have run CheckWorkflow before
+// dispatching any tasks. helper is a generated, non-secret container name.
+// Persist before issuing Docker work and clear only after confirming cleanup.
 func (s *Store) Begin(configID, workflow, helper string) (*Intent, error) {
 	if helper == "" || len(helper) > 128 {
 		return nil, errors.New("missing helper intent identity")
 	}
-	name, err := intentName(configID, workflow)
+	key, err := workflowKey(configID, workflow)
 	if err != nil {
 		return nil, err
 	}
@@ -244,6 +264,8 @@ func (s *Store) Begin(configID, workflow, helper string) (*Intent, error) {
 	if !((helper[0] >= 'a' && helper[0] <= 'z') || (helper[0] >= '0' && helper[0] <= '9')) {
 		return nil, errors.New("invalid helper name")
 	}
+	digest := sha256.Sum256([]byte(helper))
+	name := configID + "-" + key + "-" + hex.EncodeToString(digest[:]) + ".intent"
 	fd, err := syscall.Openat(int(s.dir.Fd()), name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if errors.Is(err, syscall.EEXIST) {
 		return nil, ErrUncertain
@@ -323,8 +345,9 @@ func (i *Intent) WriteRecord(record Record) error {
 	return nil
 }
 
-// Clear is only safe after confirmed helper removal, while the workflow lock
-// remains held. A failed clear must be treated as requiring manual recovery.
+// Clear is only safe once the helper is confirmed absent or creation was never
+// issued, while the workflow lock remains held. If the record also tracks
+// container stops, all required restarts must be confirmed first.
 func (i *Intent) Clear() error {
 	if err := syscall.Unlinkat(int(i.store.dir.Fd()), i.name); err != nil {
 		return errors.Join(ErrRecoveryRequired, fmt.Errorf("remove helper intent: %w", err))

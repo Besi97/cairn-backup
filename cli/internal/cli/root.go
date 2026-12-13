@@ -10,6 +10,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 
@@ -68,18 +69,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 	cmd.SetOut(stdout)
 	cmd.SetErr(stderr)
 	if ctx.Err() != nil {
-		fmt.Fprintf(stderr, "Interrupted: %v\n", context.Cause(ctx))
-		return 128 + int(cancellation.From(ctx))
+		return reportInterruption(ctx, stderr, nil)
 	}
 	err := cmd.ExecuteContext(ctx)
 	if ctx.Err() != nil && !completed {
-		fmt.Fprintf(stderr, "Interrupted: %v\n", context.Cause(ctx))
-		var secondary *borg.SecondaryError
-		var cleanup *workflow.CleanupError
-		if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup) {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
-		}
-		return 128 + int(cancellation.From(ctx))
+		return reportInterruption(ctx, stderr, err)
 	}
 	if err != nil {
 		var operation *exitError
@@ -93,6 +87,20 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer, version s
 		return exitInvalidInput
 	}
 	return exitSuccess
+}
+
+func reportInterruption(ctx context.Context, stderr io.Writer, err error) int {
+	fmt.Fprintf(stderr, "Interrupted: %v\n", context.Cause(ctx))
+	var secondary *borg.SecondaryError
+	var cleanup *workflow.CleanupError
+	var inspect *helperintent.InspectError
+	if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup) {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+	} else if errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) ||
+		errors.Is(err, helperintent.ErrPersistence) || errors.As(err, &inspect) {
+		fmt.Fprintln(stderr, "Error: Docker helper intent may require manual recovery. Check Docker and the helper intent records before rerunning.")
+	}
+	return 128 + int(cancellation.From(ctx))
 }
 
 func newRootCommand(version string) *cobra.Command {

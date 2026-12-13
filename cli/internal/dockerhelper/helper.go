@@ -350,12 +350,29 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	create := exec.Command("docker", args...)
 	create.Stdout, create.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
-		// Docker may have created the container even if the client lost contact.
-		err = errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
+		result := failure
 		if borg.IsCancellation(err) {
-			return borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, err
+			result.Outcome = borg.Interrupted
 		}
-		return failure, err
+		if create.Process != nil {
+			// Docker may have created the container even if the client lost contact.
+			return result, errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
+		}
+		// RunOwnedProcess did not start Docker. Persist that fact before the
+		// inline-stop caller can restart targets, keeping their states intact.
+		primary := fmt.Errorf("create Docker helper: %w", err)
+		if spec.record != nil {
+			record := *spec.record
+			record.HelperState = "not_created"
+			if err := intent.WriteRecord(record); err != nil {
+				return result, &helperCleanupFailure{primary: primary, cleanup: err}
+			}
+			spec.record.HelperState = record.HelperState
+		}
+		if err := clear(); err != nil {
+			return result, &helperCleanupFailure{primary: primary, cleanup: err}
+		}
+		return result, primary
 	}
 	start := exec.Command("docker", "--host", host, "start", "--attach", "--interactive", name)
 	start.Stdin, start.Stdout, start.Stderr = bytes.NewReader(payload), diagnostics, diagnostics

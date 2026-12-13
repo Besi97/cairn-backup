@@ -125,8 +125,22 @@
         "tasks": {
           "type": "array",
           "minItems": 1,
-          "description": "Run concurrently. Let siblings finish after a warning or failure, then stop the workflow.",
-          "items": { "$ref": "#/$defs/task" }
+          "description": "Run concurrently. Let siblings finish after a warning or failure, then stop the workflow. Inline Docker stops require a sole Docker backup in the stage.",
+          "items": { "$ref": "#/$defs/task" },
+          "if": {
+            "contains": {
+              "required": ["type"],
+              "properties": { "type": { "const": "docker_volume_backup" } },
+              "anyOf": [
+                { "required": ["auto_stop"], "properties": { "auto_stop": { "const": true } } },
+                { "required": ["stop_containers"], "properties": { "stop_containers": { "type": "array", "minItems": 1 } } }
+              ]
+            }
+          },
+          "then": {
+            "contains": { "required": ["type"], "properties": { "type": { "const": "docker_volume_backup" } } },
+            "maxContains": 1
+          }
         }
       }
     },

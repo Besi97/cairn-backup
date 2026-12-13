@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/Besi97/cairn-backup/cli/internal/cancellation"
+	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
 )
@@ -223,6 +224,24 @@ func TestInterruptedInvocation(t *testing.T) {
 		}
 		if stdout.Len() != 0 || !strings.Contains(stderr.String(), "Interrupted:") || strings.Contains(stderr.String(), "usage") {
 			t.Fatalf("stdout = %q, stderr = %q", &stdout, &stderr)
+		}
+	}
+}
+
+func TestInterruptionReportsJoinedHelperRecovery(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cancellation.Signal(syscall.SIGINT))
+	private := errors.New("private details")
+	for _, recovery := range []error{nil, helperintent.ErrRecoveryRequired, helperintent.ErrUncertain,
+		helperintent.ErrPersistence, &helperintent.InspectError{Err: private}} {
+		err := &exitError{code: exitFailure, err: errors.Join(ctx.Err(), private, recovery)}
+		var stderr bytes.Buffer
+		code := reportInterruption(ctx, &stderr, err)
+		output := stderr.String()
+		if code != 130 || !strings.HasPrefix(output, "Interrupted:") || strings.Contains(output, private.Error()) ||
+			strings.Contains(output, "manual recovery") != (recovery != nil) ||
+			(recovery == nil && strings.Contains(output, "Error:")) {
+			t.Fatalf("recovery=%v exit=%d stderr=%q", recovery, code, output)
 		}
 	}
 }

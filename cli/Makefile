@@ -48,7 +48,7 @@ docker-volume-test:
 	@test "$(CAIRN_DOCKER_TRUST_SHARED_PATHS)" = 1 || { echo "Verify shared daemon paths and set CAIRN_DOCKER_TRUST_SHARED_PATHS=1" >&2; exit 1; }
 	@set -e; output=$$(mktemp); trap 'rm -f "$$output"' EXIT; \
 	export CAIRN_DOCKER_TEST_IMAGE="$(CAIRN_DOCKER_TEST_IMAGE)" CAIRN_DOCKER_TEST_REQUIRED=1; \
-	for name in TestDockerVolumeBackupRestore TestDockerBindBackupRestore TestDockerVolumeCreationRace TestDockerVolumeConsumers; do \
+	for name in TestParallelDockerBackups TestDockerVolumeBackupRestore TestDockerBindBackupRestore TestDockerVolumeCreationRace TestDockerVolumeConsumers; do \
 	  if ! $(GO) test -race -count=1 -v -run "^$${name}$$" ./internal/cli > "$$output" 2>&1; then cat "$$output"; exit 1; fi; \
 	  cat "$$output"; \
 	  grep -q "^--- PASS: $${name} " "$$output" || { echo "$$name did not pass (missing or skipped)" >&2; exit 1; }; \
