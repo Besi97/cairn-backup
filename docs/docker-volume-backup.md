@@ -147,6 +147,11 @@ keys directory and a trusted, pinned image to limit exposure.
 
 ## Recovery after uncertain cleanup
 
+**Before downgrading or running an older Cairn CLI, resolve any retained records
+with the newer version.** Newer Cairn recognizes older per-workflow markers,
+but older manual workflow runs can miss newer per-helper records even when an
+older agent would detect them.
+
 An interrupted host or Docker failure can leave a helper running. Cairn fails
 closed rather than starting the same workflow or a replacement agent while an
 intent remains or cannot be inspected. Stop the affected agent and ensure no

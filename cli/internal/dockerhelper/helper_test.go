@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -363,7 +364,16 @@ func TestAmbiguousCreateAndCancellation(t *testing.T) {
 			if tc.createFailure {
 				t.Setenv("TEST_CREATE", "1")
 			}
-			script := "#!/bin/sh\ncase \"$3\" in volume|create) if [ \"$TEST_BLOCK\" = \"$3\" ]; then sleep 30; fi; if [ \"$3\" = create ]; then exit \"${TEST_CREATE:-0}\"; fi;; esac\n"
+			script := `#!/bin/sh
+case "$3" in
+ volume|create)
+   if [ "$TEST_BLOCK" = "$3" ]; then
+     printf 'helper-started\n' >&2
+     exec sleep 30
+   fi
+   if [ "$3" = create ]; then exit "${TEST_CREATE:-0}"; fi ;;
+esac
+`
 			if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -375,9 +385,26 @@ func TestAmbiguousCreateAndCancellation(t *testing.T) {
 			id := strings.Repeat("a", 64)
 			spec := Spec{Image: "image", Volume: "a", ConfigID: id, Workflow: "job", IntentStore: store,
 				Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
-			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			result, err := Run(ctx, spec, &bytes.Buffer{})
+			output := &readyWriter{ready: make(chan struct{})}
+			if tc.block != "" {
+				go func() {
+					select {
+					case <-output.ready:
+						cancel()
+					case <-ctx.Done():
+					}
+				}()
+			}
+			result, err := Run(ctx, spec, output)
+			if tc.block != "" {
+				select {
+				case <-output.ready:
+				default:
+					t.Fatal("Docker command never started")
+				}
+			}
 			if err == nil || (result.Outcome == borg.Interrupted) != tc.interrupted {
 				t.Fatalf("result %+v: %v", result, err)
 			}
@@ -386,6 +413,44 @@ func TestAmbiguousCreateAndCancellation(t *testing.T) {
 			}
 			if got := errors.Is(store.CheckConfig(id), helperintent.ErrUncertain); got != tc.uncertain {
 				t.Fatalf("marker uncertainty: %v", got)
+			}
+		})
+	}
+}
+
+func TestCreateNeverStartedClearsIntent(t *testing.T) {
+	for _, preCanceled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("canceled=%t", preCanceled), func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			t.Setenv("DOCKER_HOST", "unix:///test.sock")
+			t.Setenv("PATH", dir) // Docker cannot start.
+			store, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			id := strings.Repeat("a", 64)
+			spec := Spec{Image: "image", BindSource: dir, ConfigID: id, Workflow: "job", IntentStore: store,
+				Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			wantOutcome, wantErr := borg.Failure, error(exec.ErrNotFound)
+			if preCanceled {
+				cancel()
+				wantOutcome, wantErr = borg.Interrupted, context.Canceled
+			}
+			// Test the create boundary directly, after bind capability checks.
+			result, err := runHelper(ctx, spec, io.Discard)
+			if result.Outcome != wantOutcome || !errors.Is(err, wantErr) ||
+				errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, borg.ErrProcessGroupNotStopped) {
+				t.Fatalf("unexpected result %+v: %v", result, err)
+			}
+			if err := store.CheckWorkflow(id, "job"); err != nil {
+				t.Fatalf("retained intent for a helper that never started: %v", err)
 			}
 		})
 	}

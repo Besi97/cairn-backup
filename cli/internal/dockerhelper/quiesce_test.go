@@ -98,6 +98,9 @@ func TestQuiesceLifecycle(t *testing.T) {
 		{"cancel and restart timeout", "cancel-timeout", borg.Interrupted, true, true, true, true, true, true},
 		{"helper removal failure", "remove-fail", borg.Success, false, true, true, true, false, false},
 		{"cancellation", "cancel", borg.Interrupted, true, false, false, true, true, true},
+		{"cancel before create", "pre-create-cancel", borg.Interrupted, true, false, false, false, true, true},
+		{"cannot persist unissued create", "pre-create-persist-fail", borg.Interrupted, true, true, true, false, false, false},
+		{"ambiguous create", "create-fail", borg.Failure, true, true, true, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -127,7 +130,8 @@ case "$3" in
      *) echo "exited $([ "$TEST_MODE" = backup-fail ] && echo 2 || echo 0)" ;;
    esac ;;
  stop) cat "$TEST_STATE"/*.intent >> "$TEST_AUDIT"; [ "$TEST_MODE" = stop-fail ] && [ "$4" = "$ID_B" ] && exit 1 ;;
- volume|create) : ;;
+ volume) : ;;
+ create) [ "$TEST_MODE" = create-fail ] && exit 1 ;;
  start)
    case "$4" in
      --attach) cat >/dev/null; case "$TEST_MODE" in cancel|cancel-timeout) touch "$TEST_READY"; sleep 30;; esac; [ "$TEST_MODE" = backup-fail ] && exit 2 ;;
@@ -149,6 +153,18 @@ exit 0
 			spec := Spec{Image: "cairn:test", Volume: "data", ConfigID: id, Workflow: "job", IntentStore: store,
 				StopContainers: []string{"one", "two", "three"}, Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
 			ctx := context.Background()
+			if strings.HasPrefix(tc.mode, "pre-create-") {
+				cancelCtx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ctx = beforeCreateContext{cancelCtx, filepath.Join(dir, "state", "cairn-helper-intents"), func() {
+					if tc.mode == "pre-create-persist-fail" {
+						if err := store.Close(); err != nil {
+							t.Error(err)
+						}
+					}
+					cancel()
+				}}
+			}
 			if tc.mode == "cancel" || tc.mode == "cancel-timeout" {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
@@ -171,7 +187,12 @@ exit 0
 			if result.Outcome != tc.outcome || (primary != nil) != tc.primary || (cleanup != nil) != tc.cleanup {
 				t.Fatalf("result %+v, primary %v, cleanup %v", result, primary, cleanup)
 			}
-			if got := errors.Is(store.CheckConfig(id), helperintent.ErrUncertain); got != tc.marker {
+			check, err := helperintent.Open(filepath.Join(dir, "state"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer check.Close()
+			if got := errors.Is(check.CheckConfig(id), helperintent.ErrUncertain); got != tc.marker {
 				t.Fatalf("marker retained: %v", got)
 			}
 			if tc.marker {
@@ -196,6 +217,12 @@ exit 0
 				if (tc.mode == "restart-fail" || strings.HasSuffix(tc.mode, "timeout")) && (record.Targets[0].State != "restart_requested" || record.Targets[1].State != "restarted") {
 					t.Fatalf("restart failure record: %+v", record)
 				}
+				if tc.mode == "pre-create-persist-fail" || tc.mode == "create-fail" {
+					if record.HelperState != "create_requested" || record.Targets[0].State != "stopped" || record.Targets[1].State != "stopped" ||
+						!errors.Is(cleanup, helperintent.ErrRecoveryRequired) || !errors.Is(cleanup, borg.ErrProcessGroupNotStopped) {
+						t.Fatalf("uncertain create state: %+v; cleanup: %v", record, cleanup)
+					}
+				}
 			}
 			data, err := os.ReadFile(filepath.Join(dir, "log"))
 			if err != nil {
@@ -214,6 +241,9 @@ exit 0
 			if tc.restartA && !bytes.Contains(audit, []byte(`"state":"restart_requested"`)) {
 				t.Fatalf("restart without durable request: %s", audit)
 			}
+			if tc.mode == "pre-create-cancel" && !bytes.Contains(audit, []byte(`"helper_state":"not_created","targets":[{"id":"`+a+`","state":"restart_requested"`)) {
+				t.Fatalf("restart did not record that create was never issued: %s", audit)
+			}
 			for _, check := range []struct {
 				needle string
 				want   bool
@@ -230,4 +260,27 @@ exit 0
 			}
 		})
 	}
+}
+
+// Cancel in RunOwnedProcess's preflight check, after the create intent is
+// durable but before Cmd.Start. No timing or daemon behavior is involved.
+type beforeCreateContext struct {
+	context.Context
+	state string
+	reach func()
+}
+
+func (c beforeCreateContext) Err() error {
+	if err := c.Context.Err(); err != nil {
+		return err
+	}
+	files, _ := filepath.Glob(filepath.Join(c.state, "*.intent"))
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err == nil && bytes.Contains(data, []byte(`"helper_state":"create_requested"`)) {
+			c.reach()
+			break
+		}
+	}
+	return c.Context.Err()
 }

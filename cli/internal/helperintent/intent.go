@@ -345,8 +345,9 @@ func (i *Intent) WriteRecord(record Record) error {
 	return nil
 }
 
-// Clear is only safe after confirmed helper removal, while the workflow lock
-// remains held. A failed clear must be treated as requiring manual recovery.
+// Clear is only safe once the helper is confirmed absent or creation was never
+// issued, while the workflow lock remains held. If the record also tracks
+// container stops, all required restarts must be confirmed first.
 func (i *Intent) Clear() error {
 	if err := syscall.Unlinkat(int(i.store.dir.Fd()), i.name); err != nil {
 		return errors.Join(ErrRecoveryRequired, fmt.Errorf("remove helper intent: %w", err))
