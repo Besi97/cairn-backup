@@ -167,10 +167,10 @@ func (o *Output) Observe(event lifecycle.Event) error {
 	defer o.mu.Unlock()
 	id := TaskID{event.RunID, event.Stage, event.Task}
 	switch event.Kind {
-	case lifecycle.TaskStarted:
+	case lifecycle.TaskStarted, lifecycle.DestinationStarted:
 		o.clear()
 		o.active[id] = activeTask{label: Attribution(event)}
-	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
+	case lifecycle.TaskFinished, lifecycle.TaskSkipped, lifecycle.DestinationFinished, lifecycle.DestinationSkipped:
 		o.clear()
 		delete(o.active, id)
 	case lifecycle.RunFinished, lifecycle.RunSkipped:

@@ -4,12 +4,71 @@ package configschema
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
+	"github.com/Besi97/cairn-backup/cli/internal/config"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 )
+
+func TestBackupRepositorySelectors(t *testing.T) {
+	schema := loadSchema(t)
+	const backup = "type: backup, archive_prefix: docs, sources: [.]"
+	for _, tc := range []struct {
+		name, fields string
+		want         []string
+		diagnostic   string
+		runtimeOnly  bool
+	}{
+		{name: "legacy", fields: backup + ", repository: local", want: []string{"local"}},
+		{name: "one destination", fields: backup + ", repositories: [local]", want: []string{"local"}},
+		{name: "preserve order", fields: backup + ", repositories: [offsite, local]", want: []string{"offsite", "local"}},
+		{name: "both", fields: backup + ", repository: local, repositories: [local]", diagnostic: "exactly one repository or repositories"},
+		{name: "neither", fields: backup, diagnostic: "exactly one repository or repositories"},
+		{name: "empty", fields: backup + ", repositories: []", diagnostic: "at least one item"},
+		{name: "duplicate", fields: backup + ", repositories: [local, offsite, local]", diagnostic: "duplicate items"},
+		{name: "null", fields: backup + ", repositories: null", diagnostic: "incorrect value type"},
+		{name: "scalar", fields: backup + ", repositories: local", diagnostic: "incorrect value type"},
+		{name: "empty item", fields: backup + `, repositories: [""]`, diagnostic: "must not be empty"},
+		{name: "unknown", fields: backup + ", repositories: [local, not-defined]", diagnostic: "/repositories/1: references an undefined repository", runtimeOnly: true},
+		{name: "check", fields: "type: check, repository: local, repositories: [local]", diagnostic: "operation-inappropriate"},
+		{name: "prune", fields: "type: prune, repository: local, repositories: [local], archive_prefix: docs, keep_daily: 2", diagnostic: "operation-inappropriate"},
+		{name: "compact", fields: "type: compact, repository: local, repositories: [local]", diagnostic: "operation-inappropriate"},
+		{name: "docker", fields: "type: docker_volume_backup, repository: local, repositories: [local], volume: data, archive_name: docs", diagnostic: "operation-inappropriate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := taskDocument(t, "{"+tc.fields+"}")
+			doc["repositories"].(map[string]any)["offsite"] = map[string]any{"location": "./other"}
+			if err := schema.Validate(doc); (err == nil) != (tc.diagnostic == "" || tc.runtimeOnly) {
+				t.Fatalf("schema validation = %v", err)
+			}
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			selected, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
+			if tc.diagnostic != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.diagnostic) || strings.Contains(err.Error(), "not-defined") {
+					t.Fatalf("runtime validation = %v, want %q", err, tc.diagnostic)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			} else if task := selected.Workflows["manual"].Stages[0].Tasks[0]; !slices.Equal(task.RepositoryNames(), tc.want) {
+				t.Fatalf("repositories = %v, want %v", task.RepositoryNames(), tc.want)
+			}
+		})
+	}
+}
 
 func TestExample(t *testing.T) {
 	schema := loadSchema(t)

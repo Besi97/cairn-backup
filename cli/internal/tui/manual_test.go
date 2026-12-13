@@ -28,6 +28,35 @@ func (f manualOperation) Run(ctx context.Context, req borg.Request) (borg.Result
 	return f(ctx, req)
 }
 
+func TestManualShowsBackupDestinations(t *testing.T) {
+	m := manualModel(t)
+	m.selected.Repositories["offsite"] = config.Repository{Location: "/offsite"}
+	m.selected.Workflows["alpha"].Stages[0].Tasks[0] = config.Task{
+		Type: "backup", Repositories: []string{"offsite", "repo"}, ArchiveName: "snapshot", Sources: []string{"."},
+	}
+	m.runs.run = func(ctx context.Context, manual workflow.Manual) (workflow.Result, error) {
+		runner := manualOperation(func(_ context.Context, req borg.Request) (borg.Result, error) {
+			if strings.Contains(strings.Join(req.Args, " "), "/offsite::") {
+				return borg.Result{Outcome: borg.Failure}, errors.New("ordinary failure")
+			}
+			return borg.Result{Outcome: borg.Success}, nil
+		})
+		return (workflow.Executor{Runner: runner, Stdout: io.Discard, Stderr: io.Discard}).Run(ctx, manual.Plan)
+	}
+	m, _ = press(m, 's', 0)
+	preview := m.confirmation()
+	if !strings.Contains(preview, "offsite, repo (in order)") || strings.Contains(preview, "secret-passphrase") {
+		t.Fatalf("confirmation = %q", preview)
+	}
+	m, cmd := press(m, 'y', 0)
+	<-m.runs.done
+	next, _ := m.Update(cmd())
+	got := next.(Model).runs.message
+	if !strings.Contains(got, "offsite: failure.\nStage 1 task 1 · repo: success.") || strings.Contains(got, "secret-passphrase") {
+		t.Fatalf("result = %q", got)
+	}
+}
+
 func TestManualShowsBlockedCleanupProgress(t *testing.T) {
 	fifo := filepath.Join(t.TempDir(), "release")
 	if err := syscall.Mkfifo(fifo, 0600); err != nil {

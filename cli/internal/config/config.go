@@ -63,6 +63,7 @@ type Task struct {
 	Args           []string        `json:"args"`
 	TimeoutSeconds int             `json:"timeout_seconds"`
 	Repository     string          `json:"repository"`
+	Repositories   []string        `json:"repositories"`
 	Volume         string          `json:"volume"`
 	BindSource     string          `json:"bind_source"`
 	StopContainers []string        `json:"stop_containers"`
@@ -87,6 +88,14 @@ type Task struct {
 	WholeArchive   bool            `json:"whole_archive"`
 	Checks         []RecoveryCheck `json:"checks"`
 	Sample         *RecoverySample `json:"sample"`
+}
+
+// RepositoryNames returns the configured destination aliases in execution order.
+func (t Task) RepositoryNames() []string {
+	if t.Repository != "" {
+		return []string{t.Repository}
+	}
+	return t.Repositories
 }
 
 type RecoveryCheck struct {

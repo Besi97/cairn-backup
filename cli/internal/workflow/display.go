@@ -76,6 +76,8 @@ func (p *presentation) observe(event lifecycle.Event) error {
 		}
 	case lifecycle.TaskSkipped:
 		p.counts.Skipped++
+		fallthrough
+	case lifecycle.DestinationSkipped:
 		label := display.Label("cairn", display.Attribution(event))
 		if _, err := fmt.Fprintf(p.output.Writer(false, label),
 			"skipped: %s\n", skipReason(event.Reason)); err != nil && p.err == nil {
@@ -101,6 +103,8 @@ func skipReason(reason lifecycle.Reason) string {
 		return "workflow preparation failed"
 	case lifecycle.Unavailable:
 		return "execution unavailable"
+	case lifecycle.ProcessNotStopped:
+		return "process group did not stop"
 	default:
 		return string(reason)
 	}

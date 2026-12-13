@@ -173,10 +173,16 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 					}
 					continue
 				}
-				repo, exists := config.Repositories[task.Repository]
-				if !exists {
-					return fail(append(fields, "repository"), "references an undefined repository")
+				for i, name := range task.RepositoryNames() {
+					if _, exists := config.Repositories[name]; !exists {
+						field := append(fields, "repository")
+						if task.Repositories != nil {
+							field = append(fields, "repositories", strconv.Itoa(i))
+						}
+						return fail(field, "references an undefined repository")
+					}
 				}
+				repo := config.Repositories[task.Repository]
 				defaultLockWait(task)
 				if task.Type == "recovery_check" {
 					if strings.ContainsAny(repo.Location, "{}\x00") || strings.ContainsAny(task.ArchiveName+task.ArchivePrefix, "/\x00") {

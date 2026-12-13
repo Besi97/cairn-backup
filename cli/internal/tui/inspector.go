@@ -59,7 +59,7 @@ func (m Model) configuredFields(fields ...string) string {
 	for i := 0; i < len(node.Content); i += 2 {
 		label, value := node.Content[i].Value, node.Content[i+1]
 		if len(fields) == 6 && fields[0] == "workflows" && fields[4] == "tasks" &&
-			(label == "type" || label == "repository") {
+			(label == "type" || label == "repository" || label == "repositories") {
 			continue
 		}
 		label = strings.ToUpper(label[:1]) + strings.ReplaceAll(label[1:], "_", " ")
@@ -114,8 +114,8 @@ func (m Model) taskDetail() string {
 		field("Operation", config.DisplayText(t.Type))) +
 		"\n\n" + section("Task settings", m.configuredFields("workflows", m.workflowName(), "stages",
 		strconv.Itoa(t.stage-1), "tasks", strconv.Itoa(t.task-1)))
-	if t.Repository != "" {
-		detail += "\n\n" + m.repositoryInfo(t.Repository)
+	for _, name := range t.RepositoryNames() {
+		detail += "\n\n" + m.repositoryInfo(name)
 	}
 	if t.Type == "docker_volume_backup" {
 		detail += "\n\n" + section("Docker helper", "Backs up the live source, not a snapshot. Helper cleanup is part of the task; removal may fail or require manual recovery.")
@@ -173,8 +173,8 @@ func (m *Model) refresh() {
 		var items []inspectionItem
 		for _, t := range m.tasks() {
 			label := fmt.Sprintf("Task %d: %s", t.task, config.DisplayText(t.Type))
-			if t.Repository != "" {
-				label += " → " + config.DisplayText(t.Repository)
+			if names := t.RepositoryNames(); len(names) > 0 {
+				label += " → " + config.DisplayText(strings.Join(names, ", "))
 			}
 			items = append(items, inspectionItem{
 				label,

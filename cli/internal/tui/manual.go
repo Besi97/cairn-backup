@@ -115,6 +115,16 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		if r.recovery {
 			message += " " + helperRecoveryNotice
 		}
+		var destinations strings.Builder
+		for i, stage := range outcome.Stages {
+			for j, task := range stage {
+				for _, destination := range task.Destinations {
+					destinations.WriteByte('\n')
+					destinations.WriteString(destinationMessage(i+1, j+1, destination.Repository, string(destination.Outcome)))
+				}
+			}
+		}
+		message += destinations.String()
 		mu.Lock()
 		if targetSummary != "" {
 			message += "\n" + targetSummary
@@ -186,6 +196,10 @@ func progressMessage(event lifecycle.Event) string {
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 	case lifecycle.TaskCleanupFailed:
 		return fmt.Sprintf("RUNNING: stage %d task %d Docker cleanup failed; manual recovery may be required.", event.Stage, event.Task)
+	case lifecycle.DestinationStarted:
+		return "RUNNING: " + destinationMessage(event.Stage, event.Task, event.Repository, "started")
+	case lifecycle.DestinationFinished, lifecycle.DestinationSkipped:
+		return "RUNNING: " + destinationMessage(event.Stage, event.Task, event.Repository, string(event.Outcome))
 	case lifecycle.CleanupStarted:
 		if event.CleanupPhase == "finally" {
 			return fmt.Sprintf("RUNNING: finally task %d started.", event.Task)
@@ -198,6 +212,10 @@ func progressMessage(event lifecycle.Event) string {
 		return fmt.Sprintf("RUNNING: cleanup task %d %s.", event.Task, config.DisplayText(string(event.Outcome)))
 	}
 	return ""
+}
+
+func destinationMessage(stage, task int, repository, status string) string {
+	return fmt.Sprintf("Stage %d task %d · %s: %s.", stage, task, config.DisplayText(repository), status)
 }
 
 func (r *manualRunner) close() {
@@ -253,6 +271,12 @@ func (m Model) confirmation() string {
 				if task.Docker.AutoStop || len(task.Docker.StopContainers) > 0 {
 					rows = append(rows, "Coordinate stack changes during backup. Docker may report success after an external stop, causing Cairn to attempt a restart; Docker stop may resume a container paused after the check.")
 				}
+			} else if len(task.Destinations) > 0 {
+				var names []string
+				for _, destination := range task.Destinations {
+					names = append(names, config.DisplayText(destination.Repository))
+				}
+				rows = append(rows, fmt.Sprintf("  %d. %s → %s (in order)", j+1, config.DisplayText(task.Type), strings.Join(names, ", ")))
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}

@@ -60,10 +60,14 @@ func validate(path string, doc *yaml.Node, value any) error {
 					reason = "must not be empty"
 				case "minItems":
 					reason = "must contain at least one item"
+				case "uniqueItems":
+					reason = "must not contain duplicate items"
 				case "minimum":
 					reason = "must be nonnegative"
 				case "oneOf":
-					if strings.Contains(leaf.SchemaURL, "/backupTask") {
+					if strings.HasSuffix(leaf.SchemaURL, "/backupTask/allOf/0") {
+						reason = "provide exactly one repository or repositories"
+					} else if strings.Contains(leaf.SchemaURL, "/backupTask") {
 						reason = "provide exactly one archive_prefix or archive_name"
 					} else {
 						reason = "invalid task type or assertion fields"

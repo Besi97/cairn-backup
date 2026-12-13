@@ -34,13 +34,28 @@ type Plan struct {
 }
 
 type Task struct {
-	Type       string
+	Type         string
+	Repository   string
+	Scope        string
+	Request      borg.Request
+	Drill        *drill.Options
+	Command      *Command
+	Docker       *dockerhelper.Spec
+	Destinations []BackupDestination
+}
+
+type BackupDestination struct {
 	Repository string
-	Scope      string
 	Request    borg.Request
-	Drill      *drill.Options
-	Command    *Command
-	Docker     *dockerhelper.Spec
+}
+
+// TaskAttribution supplies the names needed to report a task without preparing it.
+func TaskAttribution(task config.Task) Task {
+	prepared := Task{Type: task.Type, Repository: task.Repository}
+	for _, name := range task.Repositories {
+		prepared.Destinations = append(prepared.Destinations, BackupDestination{Repository: name})
+	}
+	return prepared
 }
 
 type Command struct {
@@ -85,13 +100,9 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 				tasks = append(tasks, prepared)
 				continue
 			}
-			repository, ok := selected.Repositories[task.Repository]
-			if !ok {
-				return Plan{}, fmt.Errorf("stage %d task %d: unknown repository", i+1, j+1)
-			}
-			prepared, err := prepareTask(task, repository, selected.Directory, now)
+			prepared, err := prepareTaskRepositories(task, selected, now)
 			if err != nil {
-				if err == errHelperImageVersion {
+				if err == errHelperImageVersion || err == errUnknownRepository {
 					return Plan{}, fmt.Errorf("stage %d task %d: %w", i+1, j+1, err)
 				}
 				// Preparation errors must not quote configured values.
@@ -102,6 +113,43 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 		plan.Stages = append(plan.Stages, tasks)
 	}
 	return plan, nil
+}
+
+var errUnknownRepository = fmt.Errorf("unknown repository")
+
+func prepareTaskRepositories(task config.Task, selected *config.Config, now time.Time) (Task, error) {
+	prepared := TaskAttribution(task)
+	if task.Repositories == nil {
+		repository, ok := selected.Repositories[task.Repository]
+		if !ok {
+			return Task{}, errUnknownRepository
+		}
+		return prepareTask(task, repository, selected.Directory, now)
+	}
+	for i, name := range task.Repositories {
+		repository, ok := selected.Repositories[name]
+		if !ok {
+			return Task{}, errUnknownRepository
+		}
+		request, err := prepareBackup(task, repository, selected.Directory, now)
+		if err != nil {
+			return Task{}, err
+		}
+		prepared.Scope = "archive template: " + request.Archive
+		prepared.Destinations[i].Request = request.Request
+	}
+	return prepared, nil
+}
+
+func prepareBackup(task config.Task, repository config.Repository, directory string, now time.Time) (backup.Prepared, error) {
+	prepared, err := backup.Prepare(backup.Options{
+		Repository: repository.Location, ArchivePrefix: task.ArchivePrefix,
+		ArchiveName: task.ArchiveName, SourceRoot: task.SourceRoot,
+		Sources: task.Sources, Excludes: task.Exclude, LockWait: task.LockWait,
+		PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile,
+	}, directory, now)
+	prepared.Request.Access.Passphrase = repository.Passphrase
+	return prepared, err
 }
 
 var releaseVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$`)
@@ -207,16 +255,12 @@ func prepareTask(task config.Task, repository config.Repository, directory strin
 		}
 		result.Drill, result.Scope = options, "recovery drill"
 	case "backup":
-		prepared, err := backup.Prepare(backup.Options{
-			Repository: repository.Location, ArchivePrefix: task.ArchivePrefix,
-			ArchiveName: task.ArchiveName, SourceRoot: task.SourceRoot,
-			Sources: task.Sources, Excludes: task.Exclude, LockWait: task.LockWait,
-			PassphraseFile: repository.PassphraseFile, IdentityFile: repository.IdentityFile,
-		}, directory, now)
+		prepared, err := prepareBackup(task, repository, directory, now)
 		if err != nil {
 			return Task{}, err
 		}
 		result.Request, result.Scope = prepared.Request, "archive template: "+prepared.Archive
+		return result, nil
 	case "prune":
 		prepared, err := prune.Prepare(prune.Options{
 			Repository: repository.Location, ArchivePrefix: task.ArchivePrefix,

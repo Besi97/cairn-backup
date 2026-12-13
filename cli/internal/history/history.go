@@ -508,6 +508,7 @@ func validEvent(e lifecycle.Event) bool {
 	case lifecycle.RunStarted, lifecycle.RunFinished, lifecycle.RunSkipped,
 		lifecycle.StageStarted, lifecycle.StageFinished, lifecycle.StageSkipped,
 		lifecycle.TaskStarted, lifecycle.TaskFinished, lifecycle.TaskSkipped, lifecycle.TaskCleanupFailed,
+		lifecycle.DestinationStarted, lifecycle.DestinationFinished, lifecycle.DestinationSkipped,
 		lifecycle.CleanupStarted, lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
 	default:
 		return false

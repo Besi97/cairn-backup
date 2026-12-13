@@ -174,3 +174,82 @@ workflows:
 		}
 	}
 }
+
+func TestRealBorgWorkflowBackupDestinations(t *testing.T) {
+	binary := realBorgEnvironment(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	base := t.TempDir()
+	const localSecret, offsiteSecret = "local $HOME {hostname}", "different offsite secret"
+	local, offsite := filepath.Join(base, "local"), filepath.Join(base, "offsite")
+	borgOutput(t, ctx, binary, localSecret, "init", "--encryption=repokey", local)
+	borgOutput(t, ctx, binary, offsiteSecret, "init", "--encryption=repokey", offsite)
+	if err := os.Mkdir(filepath.Join(base, "source"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const contents = "same backup input\n"
+	for name, data := range map[string]string{
+		"source/payload": contents, "source/skip.tmp": "excluded", "offsite-key": offsiteSecret + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(base, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := fmt.Sprintf(`version: 1
+repositories:
+  local: {location: ./local, passphrase: %q}
+  unavailable: {location: ./not-initialized}
+  offsite: {location: ./offsite, passphrase_file: ./offsite-key}
+workflows:
+  manual:
+    stages:
+      - tasks:
+          - type: backup
+            repositories: [local, unavailable, offsite]
+            archive_prefix: snapshot
+            source_root: ./source
+            sources: [payload, skip.tmp]
+            exclude: ["*.tmp"]
+            lock_wait: 0
+`, localSecret)
+	path := filepath.Join(base, "config.yaml")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BORG_PASSPHRASE", "inherited wrong secret")
+	var output bytes.Buffer
+	if code := Run(ctx, []string{"workflow", "run", "manual", "--config", path}, &output, &output, "test"); code != 2 {
+		t.Fatalf("code=%d output=%s", code, &output)
+	}
+	got := output.String()
+	if strings.Contains(got, localSecret) || strings.Contains(got, offsiteSecret) {
+		t.Fatal("configured credential leaked")
+	}
+	for _, want := range []string{
+		"backup/local] completed", "backup/unavailable] failed", "backup/offsite] completed", `Workflow "manual" failed; tasks: 1 failed.`,
+	} {
+		_, rest, ok := strings.Cut(got, want)
+		if !ok {
+			t.Fatalf("missing ordered result %q: %s", want, &output)
+		}
+		got = rest
+	}
+	archives := repositoryArchives(t, ctx, binary, local, localSecret)
+	if len(archives) != 1 {
+		t.Fatalf("local archives = %v", archives)
+	}
+	for archive := range archives {
+		if !strings.HasPrefix(archive, "snapshot-") {
+			t.Fatalf("archive = %q", archive)
+		}
+		assertArchiveNames(t, repositoryArchives(t, ctx, binary, offsite, offsiteSecret), archive)
+		for repo, secret := range map[string]string{local: localSecret, offsite: offsiteSecret} {
+			if got := borgOutput(t, ctx, binary, secret, "extract", "--stdout", repo+"::"+archive, "payload"); string(got) != contents {
+				t.Fatalf("%s archive contents = %q", repo, got)
+			}
+			if listing := borgOutput(t, ctx, binary, secret, "list", "--short", repo+"::"+archive); string(listing) != "payload\n" {
+				t.Fatalf("%s archive members = %q", repo, listing)
+			}
+		}
+	}
+}

@@ -31,10 +31,11 @@ type helperContext struct {
 }
 
 type TaskResult struct {
-	Result     borg.Result
-	Err        error
-	CleanupErr error
-	Recovery   *report.Evidence
+	Result       borg.Result
+	Err          error
+	CleanupErr   error
+	Recovery     *report.Evidence
+	Destinations []DestinationResult
 }
 
 // CleanupError identifies a cleanup problem separately from the run outcome.
@@ -233,16 +234,19 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 				defer group.Done()
 				event := lifecycle.Event{Stage: i + 1, Task: j + 1, Operation: task.Type, Repository: task.Repository}
 				if ctx.Err() != nil {
-					event.Kind, event.Outcome, event.Reason = lifecycle.TaskSkipped, lifecycle.Skipped, lifecycle.Cancelled
-					events.Emit(event)
+					skipTask(events, event, task, lifecycle.Cancelled)
 					results[j] = TaskResult{Result: borg.Result{Outcome: borg.Interrupted, ExitCode: -1}, Err: ctx.Err()}
 					return
 				}
 				event.Kind = lifecycle.TaskStarted
 				events.Emit(event)
-				attribution := taskAttribution(plan.Name, i+1, j+1, task.Type, task.Repository)
 				id := display.TaskID{Run: presentation.runID, Stage: i + 1, Task: j + 1}
-				results[j] = runTask(ctx, runner, output, id, attribution, task)
+				if len(task.Destinations) > 0 {
+					results[j] = runBackupDestinations(ctx, runner, output, id, events, plan.Name, event, task)
+				} else {
+					attribution := taskAttribution(plan.Name, i+1, j+1, task.Type, task.Repository)
+					results[j] = runTask(ctx, runner, output, id, attribution, task)
+				}
 				event.Kind, event.Outcome = lifecycle.TaskFinished, lifecycle.FromBorg(results[j].Result.Outcome)
 				event.Recovery = results[j].Recovery
 				if results[j].Err != nil && event.Outcome != lifecycle.Interrupted {
@@ -312,9 +316,18 @@ func skipStages(events *lifecycle.Run, plan Plan, from int, reason lifecycle.Rea
 	for i := from; i < len(plan.Stages); i++ {
 		events.Emit(lifecycle.Event{Kind: lifecycle.StageSkipped, Stage: i + 1, Outcome: lifecycle.Skipped, Reason: reason})
 		for j, task := range plan.Stages[i] {
-			events.Emit(lifecycle.Event{Kind: lifecycle.TaskSkipped, Stage: i + 1, Task: j + 1,
-				Operation: task.Type, Repository: task.Repository, Outcome: lifecycle.Skipped, Reason: reason})
+			skipTask(events, lifecycle.Event{Stage: i + 1, Task: j + 1, Operation: task.Type, Repository: task.Repository}, task, reason)
 		}
+	}
+}
+
+func skipTask(events *lifecycle.Run, event lifecycle.Event, task Task, reason lifecycle.Reason) {
+	event.Kind, event.Outcome, event.Reason = lifecycle.TaskSkipped, lifecycle.Skipped, reason
+	events.Emit(event)
+	event.Kind = lifecycle.DestinationSkipped
+	for _, destination := range task.Destinations {
+		event.Repository = destination.Repository
+		events.Emit(event)
 	}
 }
 

@@ -271,7 +271,7 @@ func (a *Agent) attribution(name string) workflow.Plan {
 	for _, stage := range a.selected.Workflows[name].Stages {
 		tasks := make([]workflow.Task, len(stage.Tasks))
 		for i, task := range stage.Tasks {
-			tasks[i] = workflow.Task{Type: task.Type, Repository: task.Repository}
+			tasks[i] = workflow.TaskAttribution(task)
 		}
 		plan.Stages = append(plan.Stages, tasks)
 	}

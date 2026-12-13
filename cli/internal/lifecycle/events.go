@@ -34,6 +34,10 @@ const (
 	CleanupFinished   Kind = "cleanup_finished"
 	CleanupSkipped    Kind = "cleanup_skipped"
 
+	DestinationStarted  Kind = "destination_started"
+	DestinationFinished Kind = "destination_finished"
+	DestinationSkipped  Kind = "destination_skipped"
+
 	Manual    Source = "manual"
 	Scheduled Source = "scheduled"
 
@@ -54,7 +58,8 @@ const (
 )
 
 // Event contains only attribution and lifecycle state. Repository is a configured
-// alias, never a location. Stage and Task are one-based; zero means not applicable.
+// alias, never a location. Destination events identify one alias within a task.
+// Stage and Task are one-based; zero means not applicable.
 // CleanupPhase identifies on_failure or finally for cleanup events.
 // An expired-occurrence event may summarize multiple missed occurrences.
 type Event struct {

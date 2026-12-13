@@ -137,8 +137,8 @@ A workflow has:
 - Required `stages`: a nonempty ordered list of objects.
 
 Each stage has only `tasks`, a nonempty list of task objects. Stages and tasks
-have no names or IDs. Each task has a required `type`; Borg tasks also require
-`repository`, which references a key in `repositories`, not a repository location.
+have no names or IDs. Each task has a required `type`. Borg tasks select a
+configured repository by name; a `backup` task can select several.
 
 Tasks run concurrently within a stage. Wait for all tasks before evaluating the
 stage result. Any warning or failure prevents subsequent stages from starting,
@@ -147,9 +147,10 @@ from warning/failure handling and must stop and reap owned subprocesses.
 
 Operations never imply another operation. To require backup before prune and
 prune before compact, place them in separate stages. Tasks in the same stage
-have no ordering guarantee, even when they reference the same repository.
-Borg remains responsible for repository/cache locking: parallel tasks may contend
-or time out; Cairn does not serialize them implicitly.
+have no ordering guarantee, even when one task's destination list includes a
+repository used by a sibling. Borg's repository/cache locks apply to each
+invocation: parallel tasks may contend or time out. Use separate stages to enforce
+ordering across tasks.
 
 The manual command contract is:
 
@@ -429,7 +430,8 @@ scheduled minute or agent startup time.
 | Field | Meaning |
 | --- | --- |
 | `type` | Required literal `backup`. |
-| `repository` | Required nonempty repository name. |
+| `repository` | One configured repository name. |
+| `repositories` | Nonempty ordered list of distinct configured repository names, e.g. `[local, offsite]`. |
 | `archive_prefix` | Nonempty prefix; append `-YYYYMMDDTHHMMSS.NNNNNNNNNZ` in UTC. |
 | `archive_name` | Nonempty exact archive name; no timestamp added. |
 | `source_root` | Optional nonempty Borg working directory. Defaults to the configuration directory. |
@@ -437,10 +439,25 @@ scheduled minute or agent startup time.
 | `exclude` | Optional list of native Borg exclusion patterns; defaults to none. |
 | `lock_wait` | Optional nonnegative integer seconds; defaults to `60`. Explicit `0` does not wait. |
 
-Require exactly one of `archive_prefix` and `archive_name`. Preserve Borg
-placeholders such as `{hostname}`, archive naming restrictions, collision
-behavior, source path layout, and exclusion semantics. Do not expand or clean
-source arguments or exclusion patterns. The source root is not a sandbox.
+Use exactly one of `repository` and `repositories`, and exactly one of
+`archive_prefix` and `archive_name`. The standalone CLI, maintenance tasks and
+`docker_volume_backup` still use a single repository.
+
+Each destination runs a separate Borg backup in list order with its own
+credentials. The source is read again each time, so contents may differ if files
+change between runs. Cairn passes the same archive name or template to each
+invocation, including one shared prefix timestamp if generated. Borg expands
+native placeholders separately, so values such as `{now}` can differ.
+Source arguments and exclusions retain their Borg semantics; the source root
+is not a sandbox.
+
+Cairn reports each destination by its configured name. An ordinary failure
+fails the task but remaining destinations are attempted when safe. The workflow
+summary still counts the backup as one task. Successful
+archives stay in place. A warning still allows remaining destinations to run;
+a warning or failure prevents later stages from starting. Cancellation or
+unconfirmed process shutdown skips remaining destinations. Use separate tasks
+for different backup settings or to run destinations in parallel.
 
 ### Prune task
 

@@ -247,12 +247,19 @@
       "title": "Backup task",
       "type": "object",
       "additionalProperties": false,
-      "required": ["type", "repository", "sources"],
+      "required": ["type", "sources"],
       "properties": {
         "type": { "const": "backup" },
         "repository": {
           "$ref": "#/$defs/nonemptyString",
-          "description": "Name of a repository defined in repositories, not its location."
+          "description": "Name of a repository defined in repositories. Mutually exclusive with the list of repositories."
+        },
+        "repositories": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonemptyString" },
+          "description": "Repository names to back up to in order. Mutually exclusive with repository."
         },
         "archive_prefix": {
           "$ref": "#/$defs/nonemptyString",
@@ -282,6 +289,9 @@
       "oneOf": [
         { "required": ["archive_prefix"] },
         { "required": ["archive_name"] }
+      ],
+      "allOf": [
+        { "oneOf": [{ "required": ["repository"] }, { "required": ["repositories"] }] }
       ]
     },
     "pruneTask": {
