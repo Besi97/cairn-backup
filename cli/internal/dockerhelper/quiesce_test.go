@@ -21,6 +21,19 @@ import (
 
 var testConfigID = strings.Repeat("d", 64)
 
+func TestStopRequiresSharedPathOptIn(t *testing.T) {
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "")
+	store, err := helperintent.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	err = NewStops(store, testConfigID, "job").Stop(t.Context(), StopSpec{Volume: "data"}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "CAIRN_DOCKER_TRUST_SHARED_PATHS=1") {
+		t.Fatalf("missing stop trust diagnostic: %v", err)
+	}
+}
+
 // Only the isolated test process is killed; the fake Docker client never
 // contacts a daemon.
 func TestStopCrashBoundaryRetainsRequestedState(t *testing.T) {

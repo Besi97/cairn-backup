@@ -75,12 +75,17 @@ and deduplicate by Docker ID.
 
 Workflows with stops require exactly one `docker_restart_stopped` in `finally`.
 It takes no arguments. After ordinary stages and `on_failure` cleanup, it
-restarts only containers this run confirmed it stopped, provided all helpers
-are confirmed gone. After a partial stop failure or graceful cancellation it
+restarts only containers this run confirmed it stopped, provided this workflow's
+helpers are confirmed gone. After a partial stop failure or graceful cancellation it
 can still restart confirmed targets; unconfirmed actions require manual
 recovery. Restart attempts have a 10-second deadline each, with a 30-second
 budget for the restart task. Cleanup failures are reported separately from
 the workflow's main outcome.
+
+Schedule workflows that share an application, volume, or bind source so they
+do not overlap when coordinating stops. Different workflows can run at the
+same time, and restart does not check for live or uncertain helpers from other
+workflows.
 
 **This is not a snapshot:** other containers, host processes, or external
 actors can still start or restart containers, write to the volume, or change
@@ -135,6 +140,9 @@ Borg keys, security state and cache directories are mounted from the host,
 including explicit `BORG_KEYS_DIR`, `BORG_SECURITY_DIR`, and `BORG_CACHE_DIR`
 paths. All Cairn processes coordinating the same configuration must use the
 same persistent `XDG_STATE_HOME` (or home directory) and lock environment.
+Keep that path stable. Cairn needs read access to the writable ancestors of
+the resolved state directory so it can sync their directory entries. Ancestors
+that Cairn can traverse but cannot write do not need read access.
 Changing or unsetting that location can hide an existing intent. Non-Docker
 workflows without a configured state location retain their previous behavior,
 so they cannot discover markers left under a different environment.
@@ -174,13 +182,19 @@ action and its durable record can leave even the preceding state stale. Check
 Docker and application state, including the actions of other actors, before
 deciding what to do. Cairn never replays a stale marker automatically.
 
-For a reliably identified helper, use `docker inspect` and remove that exact
-container with `docker rm -f NAME` if it exists. Confirm all relevant helpers
-are gone before recovering stopped containers. Only remove records after their
-helper or targets have been investigated and safely recovered. If a marker cannot be read or the
-helper cannot be identified, keep the marker: investigate permissions, Cairn
-diagnostics and Docker's container list (`docker ps -a --no-trunc`) to establish
-what happened. A failed intent persistence occurs before helper creation for
-that attempt, but marker contents alone do not establish its history. If Docker
-cannot be contacted or absence cannot be established, do not remove the marker
-or restart the workflow. Keep unrelated markers and containers intact.
+Use the exact Docker Unix socket from the affected run for **every** Docker
+command during recovery. Set `socket` to that run's `DOCKER_HOST` value, or to
+`unix:///var/run/docker.sock` if it was unset or empty. Pass
+`docker --host "$socket"` explicitly; the shell's active Docker context can
+point elsewhere. Keep the records if you cannot verify the daemon's identity.
+
+Inspect a reliably identified helper with `docker --host "$socket" inspect NAME`.
+Remove that exact container with `docker --host "$socket" rm -f NAME` if it
+exists. Confirm all relevant helpers are gone before recovering stopped
+containers. Only remove records after their helper or targets have been
+investigated and safely recovered. If a marker cannot be read or the helper
+cannot be identified, keep the marker. Check permissions, Cairn diagnostics,
+and `docker --host "$socket" ps -a --no-trunc` to establish what happened.
+Marker contents alone do not establish what Docker did. If Docker cannot be
+contacted or absence cannot be established, do not remove the marker or restart
+the workflow. Keep unrelated markers and containers intact.

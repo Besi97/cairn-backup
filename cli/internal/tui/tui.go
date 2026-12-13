@@ -14,6 +14,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/Besi97/cairn-backup/cli/internal/archive"
 	"github.com/Besi97/cairn-backup/cli/internal/config"
+	"github.com/Besi97/cairn-backup/cli/internal/dockerhelper"
 	"github.com/Besi97/cairn-backup/cli/internal/volume"
 	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
@@ -261,15 +262,23 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refresh()
 				return m, nil
 			}
-			m.prepared, m.confirmFrom, m.page = &manual, m.page, confirmPage
 			var names []string
 			for _, stage := range manual.Plan.Stages {
 				for _, task := range stage {
-					if task.DockerStop != nil && task.DockerStop.Source() != "" {
-						names = append(names, task.DockerStop.Source())
+					if task.DockerStop == nil {
+						continue
+					}
+					if err := dockerhelper.CheckStopTrust(); err != nil {
+						m.status = err.Error()
+						m.refresh()
+						return m, nil
+					}
+					if source := task.DockerStop.Source(); source != "" {
+						names = append(names, source)
 					}
 				}
 			}
+			m.prepared, m.confirmFrom, m.page = &manual, m.page, confirmPage
 			if len(names) > 0 {
 				m.volumeJob++
 				m.volumeJobKind = volumeConfirmation

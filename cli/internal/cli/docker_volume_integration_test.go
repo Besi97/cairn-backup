@@ -484,7 +484,8 @@ exec %q "$@"
 				write(failRemoval, helpers[0], 0600)
 				stop(cancellation.Signal(syscall.SIGINT))
 				<-done
-				if code != 130 || !strings.Contains(diagnostics.String(), "remove Docker helper") {
+				if code != 130 || !strings.Contains(diagnostics.String(), "remove Docker helper") ||
+					strings.Count(diagnostics.String(), "Check Docker and the records in cairn-helper-intents") != 1 {
 					t.Fatalf("cancelled workflow exit %d: %s", code, &diagnostics)
 				}
 				if files := intentFiles(); len(markerPaths()) != 1 || files[helpers[0]] == "" {

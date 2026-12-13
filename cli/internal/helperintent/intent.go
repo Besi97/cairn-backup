@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // ErrUncertain means Docker work from another operation may be outstanding.
@@ -118,10 +120,10 @@ func openExisting(state string, openState func(string) (*os.File, error)) (*Stor
 
 // Open creates or opens a private directory under an absolute state directory.
 func Open(state string) (*Store, error) {
-	return open(state, os.MkdirAll, os.Open)
+	return open(state, os.MkdirAll, os.Open, (*os.File).Sync)
 }
 
-func open(state string, mkdirAll func(string, os.FileMode) error, openState func(string) (*os.File, error)) (*Store, error) {
+func open(state string, mkdirAll func(string, os.FileMode) error, openState func(string) (*os.File, error), syncDir func(*os.File) error) (*Store, error) {
 	if !filepath.IsAbs(state) {
 		return nil, errors.New("helper state directory must be absolute")
 	}
@@ -139,6 +141,9 @@ func open(state string, mkdirAll func(string, os.FileMode) error, openState func
 	}
 	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
 		return nil, &InspectError{Err: errors.New("helper state parent must be user-owned and not group/world writable")}
+	}
+	if err := syncStateAncestors(state, syncDir); err != nil {
+		return nil, &InspectError{Err: err}
 	}
 	if err := syscall.Mkdirat(int(base.Fd()), "cairn-helper-intents", 0700); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return nil, stateAccessError(err)
@@ -158,11 +163,41 @@ func open(state string, mkdirAll func(string, os.FileMode) error, openState func
 		return nil, &InspectError{Err: errors.New("helper intent directory must be user-owned with mode 0700")}
 	}
 	// Make creation of the directory durable before any helper is launched.
-	if err := base.Sync(); err != nil {
+	if err := syncDir(base); err != nil {
 		dir.Close()
 		return nil, &InspectError{Err: err}
 	}
 	return &Store{dir: dir}, nil
+}
+
+func syncStateAncestors(state string, syncDir func(*os.File) error) error {
+	resolved, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		return fmt.Errorf("resolve helper state directory: %w", err)
+	}
+	// A path that already exists may have just been created by another opener
+	// that has not synced it yet. Sync each parent Cairn could have written.
+	for child := resolved; child != "/"; {
+		parent := filepath.Dir(child)
+		child = parent
+		err := unix.Faccessat(unix.AT_FDCWD, parent, unix.W_OK, unix.AT_EACCESS)
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EROFS) {
+			continue // No Cairn-created entry here; allow search-only ancestors.
+		}
+		if err != nil {
+			return fmt.Errorf("check writable helper state ancestor %q: %w", parent, err)
+		}
+		dir, err := os.Open(parent)
+		if err != nil {
+			return fmt.Errorf("open writable helper state ancestor for sync: %w", err)
+		}
+		err = syncDir(dir)
+		dir.Close()
+		if err != nil {
+			return fmt.Errorf("sync helper state ancestor %q: %w", parent, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.dir.Close() }

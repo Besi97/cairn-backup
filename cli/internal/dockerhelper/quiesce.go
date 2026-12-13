@@ -98,16 +98,26 @@ func (s *Stops) inspect(ctx context.Context, target string, diagnostics io.Write
 	return volume.Consumer{ID: fields[0], Name: target, Running: fields[1] == "true", Paused: fields[2] == "true"}, nil
 }
 
+// CheckStopTrust checks the opt-in before a workflow can issue Docker stops.
+func CheckStopTrust() error {
+	if os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
+		return errors.New("docker_stop requires CAIRN_DOCKER_TRUST_SHARED_PATHS=1 after verifying the daemon shares host paths")
+	}
+	return nil
+}
+
 func (s *Stops) Stop(ctx context.Context, spec StopSpec, diagnostics io.Writer) error {
 	if s.persistErr != nil {
 		return s.persistErr
+	}
+	if err := CheckStopTrust(); err != nil {
+		return err
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
 		host = "unix:///var/run/docker.sock"
 	}
-	if s.store == nil || !strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" ||
-		(s.host != "" && s.host != host) {
+	if s.store == nil || !strings.HasPrefix(host, "unix:///") || (s.host != "" && s.host != host) {
 		return errors.New("docker_stop requires a locked workflow and a trusted local Docker socket")
 	}
 	s.host = host

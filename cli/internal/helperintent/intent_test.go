@@ -224,9 +224,9 @@ func TestStateAccessIOFailureIsUncertain(t *testing.T) {
 		run  func() (*Store, error)
 	}{
 		{"open existing", func() (*Store, error) { return openExisting(state, ioFailure) }},
-		{"open default parent", func() (*Store, error) { return open(state, os.MkdirAll, ioFailure) }},
+		{"open default parent", func() (*Store, error) { return open(state, os.MkdirAll, ioFailure, (*os.File).Sync) }},
 		{"prepare default parent", func() (*Store, error) {
-			return open(state, func(string, os.FileMode) error { return syscall.EIO }, os.Open)
+			return open(state, func(string, os.FileMode) error { return syscall.EIO }, os.Open, (*os.File).Sync)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,6 +247,94 @@ func TestStateAccessIOFailureIsUncertain(t *testing.T) {
 		if errors.As(err, &inspect) || !errors.Is(err, cause) {
 			t.Fatalf("invalid path classified as uncertain: %v", err)
 		}
+	}
+}
+
+func TestOpenSyncsFreshStateThroughSymlink(t *testing.T) {
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(target, "new")
+	state := filepath.Join(link, "new", "state")
+	synced := make(map[string]bool)
+	store, err := open(state, os.MkdirAll, os.Open, func(dir *os.File) error {
+		synced[dir.Name()] = true
+		return dir.Sync()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, path := range []string{state, parent, target} {
+		if !synced[path] {
+			t.Errorf("did not sync %q", path)
+		}
+	}
+}
+
+func TestOpenCannotBypassAncestorSyncOnRetry(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(base, "new")
+	state := filepath.Join(parent, "state")
+	for range 2 {
+		store, err := open(state, os.MkdirAll, os.Open, func(dir *os.File) error {
+			if dir.Name() == parent {
+				return syscall.EIO
+			}
+			return dir.Sync()
+		})
+		if store != nil {
+			store.Close()
+			t.Fatal("opened store before confirming ancestor sync")
+		}
+		var inspect *InspectError
+		if !errors.As(err, &inspect) || !errors.Is(err, syscall.EIO) {
+			t.Fatalf("ancestor sync failure lost: %v", err)
+		}
+		if _, err := os.Stat(state); err != nil {
+			t.Fatalf("state should be visible even though its sync failed: %v", err)
+		}
+	}
+}
+
+func TestOpenWithUnreadableAncestor(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open search-only directories")
+	}
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+		want error
+	}{
+		{"search only", 0100, nil},
+		{"writable but unreadable", 0300, syscall.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			state := filepath.Join(parent, "state")
+			if err := os.Mkdir(state, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(parent, 0700) })
+			store, err := Open(state)
+			if store != nil {
+				store.Close()
+			}
+			if !errors.Is(err, tc.want) || (store == nil) != (tc.want != nil) {
+				t.Fatalf("store=%v error=%v; want error %v", store, err, tc.want)
+			}
+		})
 	}
 }
 
