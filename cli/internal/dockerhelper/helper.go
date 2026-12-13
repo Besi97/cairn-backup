@@ -107,19 +107,52 @@ func (m Mount) Argument() (string, error) {
 type Spec struct {
 	Image, Volume, ConfigID, Workflow string
 	BindSource                        string
-	StopContainers                    []string
-	AutoStop                          bool
 	// LocalRepository is mounted at its host path, preserving Borg's recorded
 	// repository location and relocation checks.
 	LocalRepository string
 	Request         Request
 	Mounts          []Mount
 	IntentStore     *helperintent.Store
-	intent          *helperintent.Intent
-	record          *helperintent.Record
 }
 
 var volumeName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+type helperCleanupFailure struct {
+	primary error
+	cleanup error
+}
+
+func (e *helperCleanupFailure) Error() string { return e.cleanup.Error() }
+
+func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
+	result, err, cleanup := RunWithCleanup(ctx, spec, diagnostics)
+	if result.Outcome == borg.Interrupted && cleanup != nil {
+		cleanup = &borg.SecondaryError{Err: cleanup}
+	}
+	return result, errors.Join(err, cleanup)
+}
+
+// RunWithCleanup reports helper cleanup separately from the backup outcome.
+func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error, error) {
+	if err := spec.validateSource(); err != nil {
+		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+	}
+	if spec.BindSource != "" {
+		if err := checkRecursiveReadOnly(ctx); err != nil {
+			outcome := borg.Failure
+			if borg.IsCancellation(err) {
+				outcome = borg.Interrupted
+			}
+			return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
+		}
+	}
+	result, err := runHelper(ctx, spec, diagnostics)
+	var cleanup *helperCleanupFailure
+	if errors.As(err, &cleanup) {
+		return result, cleanup.primary, cleanup.cleanup
+	}
+	return result, err, nil
+}
 
 // Source identifies the selected mount for discovery and display.
 func (s Spec) Source() string {
@@ -149,9 +182,6 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 	if spec.IntentStore == nil || spec.Image == "" || strings.HasPrefix(spec.Image, "-") ||
 		strings.ContainsAny(spec.Image, "\x00\n") {
 		return failure, errors.New("invalid Docker helper specification")
-	}
-	if err := spec.validateSource(); err != nil {
-		return failure, err
 	}
 	if spec.BindSource != "" {
 		spec.Mounts = append(spec.Mounts, Mount{Source: spec.BindSource, Destination: "/cairn-volume", ReadOnly: true})
@@ -299,29 +329,26 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		}
 		args = append(args, "--mount", value)
 	}
-	name := ""
-	intent := spec.intent
-	if intent == nil {
-		nameBytes := make([]byte, 16)
-		if _, err := rand.Read(nameBytes); err != nil {
-			return failure, err
+	nameBytes := make([]byte, 16)
+	if _, err := rand.Read(nameBytes); err != nil {
+		return failure, err
+	}
+	name := "cairn-helper-" + hex.EncodeToString(nameBytes)
+	intent, err := spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, name)
+	if err != nil {
+		if errors.Is(err, helperintent.ErrUncertain) {
+			return failure, errors.Join(err, borg.ErrProcessGroupNotStopped)
 		}
-		name = "cairn-helper-" + hex.EncodeToString(nameBytes)
-		intent, err = spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, name)
-		if err != nil {
-			if errors.Is(err, helperintent.ErrUncertain) {
-				return failure, errors.Join(err, borg.ErrProcessGroupNotStopped)
-			}
-			return failure, err
-		}
-	} else {
-		name = spec.record.Helper
+		return failure, err
 	}
 	clear := func() error {
-		if spec.intent != nil {
-			return nil // The caller owns the combined marker.
+		err := intent.Clear()
+		// A failed unlink leaves a marker for the restart guard to find.
+		// A failed sync after unlink may hide the outstanding record.
+		if errors.Is(err, helperintent.ErrPersistence) {
+			err = errors.Join(err, borg.ErrProcessGroupNotStopped)
 		}
-		return intent.Clear()
+		return err
 	}
 	// Bind mounts use --mount, which rejects missing daemon-side sources.
 	// Docker's volume mount would silently create a missing named volume.
@@ -341,12 +368,6 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		args = append(args, "--mount", "type=volume,src="+spec.Volume+",dst=/cairn-volume,readonly,volume-nocopy")
 	}
 	args = append(args, "--name", name, spec.Image, "__docker-volume-helper")
-	if spec.record != nil {
-		spec.record.HelperState = "create_requested"
-		if err := intent.WriteRecord(*spec.record); err != nil {
-			return failure, err
-		}
-	}
 	create := exec.Command("docker", args...)
 	create.Stdout, create.Stderr = io.Discard, diagnostics
 	if err := borg.RunOwnedProcess(ctx, create); err != nil {
@@ -358,17 +379,7 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 			// Docker may have created the container even if the client lost contact.
 			return result, errors.Join(fmt.Errorf("create Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
 		}
-		// RunOwnedProcess did not start Docker. Persist that fact before the
-		// inline-stop caller can restart targets, keeping their states intact.
 		primary := fmt.Errorf("create Docker helper: %w", err)
-		if spec.record != nil {
-			record := *spec.record
-			record.HelperState = "not_created"
-			if err := intent.WriteRecord(record); err != nil {
-				return result, &helperCleanupFailure{primary: primary, cleanup: err}
-			}
-			spec.record.HelperState = record.HelperState
-		}
 		if err := clear(); err != nil {
 			return result, &helperCleanupFailure{primary: primary, cleanup: err}
 		}
@@ -398,13 +409,6 @@ func runHelper(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Resu
 		cleanupErr := errors.Join(fmt.Errorf("remove Docker helper (manual recovery required): %w", err), borg.ErrProcessGroupNotStopped, helperintent.ErrRecoveryRequired)
 		result, primary := helperOutcome(code, statusErr, runErr, interrupted)
 		return result, &helperCleanupFailure{primary: primary, cleanup: cleanupErr}
-	}
-	if spec.record != nil {
-		spec.record.HelperState = "removed"
-		if err := intent.WriteRecord(*spec.record); err != nil {
-			result, primary := helperOutcome(code, statusErr, runErr, interrupted)
-			return result, &helperCleanupFailure{primary: primary, cleanup: errors.Join(err, borg.ErrProcessGroupNotStopped)}
-		}
 	}
 	if err := clear(); err != nil {
 		result, primary := helperOutcome(code, statusErr, runErr, interrupted)

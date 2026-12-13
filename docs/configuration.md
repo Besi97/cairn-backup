@@ -152,8 +152,12 @@ Borg remains responsible for repository/cache locking: parallel tasks may conten
 or time out; Cairn does not serialize them implicitly.
 
 Multiple `docker_volume_backup` tasks can share a stage. Each backs up one
-source to one repository. A Docker backup using `auto_stop: true` or a nonempty
-`stop_containers` list must be the only Docker backup in its stage.
+source to one repository. To stop containers first, use `docker_stop` in an
+earlier stage, selecting exactly one of `containers` (1–16 names or IDs),
+`volume` or `bind_source`. At most one stop task is allowed per stage and it
+cannot share a stage with a Docker backup. Workflows with stop tasks require
+exactly one `{type: docker_restart_stopped}` in `finally`, with no targets.
+See [Docker volume backup](docker-volume-backup.md) for access and recovery.
 
 The manual command contract is:
 
@@ -300,8 +304,9 @@ finally:
 
 After execution stops with a warning (including in the final stage), failure,
 timeout, or cancellation, these tasks run sequentially, even if one fails.
-The optional `finally` list accepts the same tasks and runs after normal execution
-and any `on_failure` tasks, regardless of their outcome.
+The optional `finally` list accepts the same tasks and, for workflows with
+`docker_stop`, one `docker_restart_stopped`. It runs after normal execution and
+any `on_failure` tasks, regardless of their outcome.
 Each has its own timeout and runs after normal tasks have returned. Cancellation
 of the normal run does not cancel cleanup. The original outcome is retained and
 cleanup errors are reported separately. For manual runs, a cleanup error after

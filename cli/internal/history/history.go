@@ -492,7 +492,13 @@ func validSummary(s Summary) bool {
 }
 
 func operation(s string) bool {
-	return s == "backup" || s == "docker_volume_backup" || s == "prune" || s == "compact" || s == "check" || s == "restore" || s == "recovery" || s == "recovery_check" || s == "command" || s == "shell"
+	switch s {
+	case "backup", "docker_volume_backup", "docker_stop", "docker_restart_stopped", "prune", "compact", "check",
+		"restore", "recovery", "recovery_check", "command", "shell":
+		return true
+	default:
+		return false
+	}
 }
 
 func validEvent(e lifecycle.Event) bool {

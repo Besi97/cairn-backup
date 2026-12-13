@@ -91,7 +91,7 @@ exec sleep 30
 				if errors.As(got.err, &secondary) != failClear {
 					t.Fatalf("unexpected secondary diagnostic: %v", got.err)
 				}
-				if failClear && !strings.Contains(secondary.Error(), "remove helper intent") {
+				if failClear && !strings.Contains(secondary.Error(), "remove Docker intent") {
 					t.Fatalf("missing intent diagnostic: %v", got.err)
 				}
 				if gotBlocked := errors.Is(store.CheckConfig(id), helperintent.ErrUncertain); gotBlocked != failClear {
@@ -206,7 +206,7 @@ exit 2
 			}
 			wantDiagnostic := "remove Docker helper"
 			if tc.cleanup == "clear" {
-				wantDiagnostic = "remove helper intent"
+				wantDiagnostic = "remove Docker intent"
 			}
 			if !strings.Contains(got.err.Error(), wantDiagnostic) {
 				t.Fatalf("missing cleanup diagnostic: %v", got.err)

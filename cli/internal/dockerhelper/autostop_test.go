@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 )
 
@@ -35,22 +34,20 @@ case "$3" in
  volume) [ "$TEST_MODE" = discovery-fail ] && exit 1 ;;
  ps) if [ "$TEST_MODE" = only-paused ]; then echo "$ID_B"; else echo "$ID_A $ID_B $ID_C"; fi ;;
  inspect)
-   if [ "$4" = "--type" ]; then
+   if [ "$6" != "--format" ]; then
      if [ "$TEST_MODE" = only-paused ]; then
        printf '[{"Id":"%s","Name":"/b","State":{"Status":"paused","Running":true,"Paused":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/b","RW":false}]}]' "$ID_B"
      else
      printf '[{"Id":"%s","Name":"/a","State":{"Status":"running","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/a","RW":true},{"Type":"volume","Name":"data","Destination":"/again","RW":false}]},{"Id":"%s","Name":"/b","State":{"Status":"paused","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/b","RW":false}]},{"Id":"%s","Name":"/c","State":{"Status":"exited","Running":false},"Mounts":[{"Type":"volume","Name":"data","Destination":"/c","RW":true}]}]' "$ID_A" "$ID_B" "$ID_C"
      fi
-   elif [ "$5" = '{{.State.Running}} {{.State.Paused}}' ]; then
+   else
      case "$TEST_MODE" in
-       race-paused) echo "true true" ;;
-       race-stopped) echo "false false" ;;
+       race-paused) echo "$8 true true" ;;
+       race-stopped) echo "$8 false false" ;;
        recheck-fail) exit 1 ;;
-       *) echo "true false" ;;
+       *) echo "$8 true false" ;;
      esac
-   elif [ "$4" = "--format" ] && [ "$6" = "$ID_A" -o "$6" = "$ID_B" ]; then
-     echo "$6 true"
-   else echo "exited 0"; fi ;;
+   fi ;;
  stop) [ "$TEST_MODE" = stop-fail ] && exit 1 ;;
  start) [ "$4" = "--attach" ] && cat >/dev/null ;;
 esac
@@ -64,7 +61,8 @@ exit 0
 				t.Fatal(err)
 			}
 			defer store.Close()
-			spec := Spec{Image: "cairn:test", Volume: "data", ConfigID: strings.Repeat("d", 64), Workflow: "job", IntentStore: store, AutoStop: true, Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			id := strings.Repeat("d", 64)
+			stops := NewStops(store, id, "job")
 			ctx := context.Background()
 			var events []AutoStopEvent
 			ctx = WithTargetsObserver(ctx, func(event AutoStopEvent) { events = append(events, event) })
@@ -74,15 +72,16 @@ exit 0
 				cancel()
 			}
 			var diagnostics bytes.Buffer
-			result, primary, cleanup := RunWithCleanup(ctx, spec, &diagnostics)
+			primary := stops.Stop(ctx, StopSpec{Volume: "data"}, &diagnostics)
+			cleanup := stops.Restart(context.WithoutCancel(ctx), &diagnostics)
 			if mode == "cancel" || mode == "discovery-fail" || mode == "recheck-fail" || mode == "stop-fail" {
 				if primary == nil || (cleanup != nil && mode != "stop-fail") {
-					t.Fatalf("result %+v: %v %v", result, primary, cleanup)
+					t.Fatalf("stop: %v; restart: %v", primary, cleanup)
 				}
-				if mode == "cancel" && (result.Outcome != borg.Interrupted || !errors.Is(primary, context.Canceled)) {
-					t.Fatalf("cancellation: %+v %v", result, primary)
+				if mode == "cancel" && !errors.Is(primary, context.Canceled) {
+					t.Fatalf("cancellation: %v", primary)
 				}
-				if mode != "stop-fail" && errors.Is(store.CheckConfig(spec.ConfigID), helperintent.ErrUncertain) {
+				if mode != "stop-fail" && errors.Is(store.CheckConfig(id), helperintent.ErrUncertain) {
 					t.Fatal("discovery created marker")
 				}
 				for _, event := range events {
@@ -98,8 +97,8 @@ exit 0
 				}
 				return
 			}
-			if primary != nil || cleanup != nil || result.Outcome != borg.Success {
-				t.Fatalf("result %+v: %v %v", result, primary, cleanup)
+			if primary != nil || cleanup != nil {
+				t.Fatalf("stop: %v; restart: %v", primary, cleanup)
 			}
 			expectedCandidates := 1
 			if mode == "only-paused" {
@@ -173,13 +172,9 @@ case "$3" in
  volume|create|rm) : ;;
  ps) echo "$ID_A" ;;
  inspect)
-   if [ "$4" = "--type" ]; then
+   if [ "$6" != "--format" ]; then
      printf '[{"Id":"%s","Name":"/app","State":{"Status":"running","Running":true},"Mounts":[{"Type":"volume","Name":"data","Destination":"/data","RW":true}]}]' "$ID_A"
-   elif [ "$5" = '{{.State.Running}} {{.State.Paused}}' ]; then
-     echo "true false"
-   elif [ "$6" = "$ID_A" ] || [ "$6" = "app" ]; then
-     echo "$ID_A true"
-   else echo "exited 0"; fi ;;
+   else echo "$ID_A true false"; fi ;;
  stop)
    # Simulate the independent actor winning immediately before Docker handles
    # Cairn's stop request, which then succeeds without changing the state.
@@ -203,16 +198,18 @@ exit 0
 				t.Fatal(err)
 			}
 			defer store.Close()
-			spec := Spec{Image: "cairn:test", Volume: "data", ConfigID: strings.Repeat("d", 64), Workflow: "job", IntentStore: store,
-				AutoStop: auto, Request: Request{Args: []string{"create"}, Dir: "/cairn-volume"}}
+			stops := NewStops(store, strings.Repeat("d", 64), "job")
+			spec := StopSpec{Volume: "data"}
 			if !auto {
-				spec.StopContainers = []string{"app"}
+				spec = StopSpec{Containers: []string{"app"}}
 			}
 			var events []AutoStopEvent
 			ctx := WithTargetsObserver(context.Background(), func(event AutoStopEvent) { events = append(events, event) })
-			result, primary, cleanup := RunWithCleanup(ctx, spec, &bytes.Buffer{})
-			if result.Outcome != borg.Success || primary != nil || cleanup != nil {
-				t.Fatalf("result %+v, primary %v, cleanup %v", result, primary, cleanup)
+			if err := stops.Stop(ctx, spec, &bytes.Buffer{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := stops.Restart(ctx, &bytes.Buffer{}); err != nil {
+				t.Fatal(err)
 			}
 			log, err := os.ReadFile(filepath.Join(dir, "log"))
 			if err != nil || string(log) != "external stop; Docker stop succeeded\nCairn restart\n" {
@@ -222,7 +219,7 @@ exit 0
 			if err != nil || string(state) != "running\n" {
 				t.Fatalf("final state: %q %v", state, err)
 			}
-			if auto && (len(events) != 3 || events[2].Kind != "stopped" || events[2].Consumers[0].ID != id) {
+			if auto && (len(events) != 2 || events[1].Kind != "stopped" || events[1].Consumers[0].ID != id) {
 				t.Fatalf("successful request event: %+v", events)
 			}
 			if !auto && len(events) != 0 {

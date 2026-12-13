@@ -3,7 +3,6 @@ package dockerhelper
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -32,274 +31,249 @@ func WithTargetsObserver(ctx context.Context, observe func(AutoStopEvent)) conte
 	return context.WithValue(ctx, targetsObserverKey{}, observe)
 }
 
-type helperCleanupFailure struct {
-	primary error
-	cleanup error
+type StopSpec struct {
+	Containers         []string
+	Volume, BindSource string
 }
 
-func (e *helperCleanupFailure) Error() string { return e.cleanup.Error() }
-
-// Run retains the original interface for callers that do not need to report
-// cleanup independently.
-func Run(ctx context.Context, spec Spec, diagnostics io.Writer) (borg.Result, error) {
-	result, err, cleanup := RunWithCleanup(ctx, spec, diagnostics)
-	if result.Outcome == borg.Interrupted && cleanup != nil {
-		cleanup = &borg.SecondaryError{Err: cleanup}
+func (s StopSpec) Source() string {
+	if s.BindSource != "" {
+		return s.BindSource
 	}
-	return result, errors.Join(err, cleanup)
+	return s.Volume
 }
 
-// RunWithCleanup preserves the backup outcome independently of restart errors.
-func RunWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer) (result borg.Result, runErr, cleanupErr error) {
-	return runWithCleanup(ctx, spec, diagnostics, 10*time.Second)
+// Stops belongs to a locked run. Stages serialize its use; it never reads or
+// replays an earlier run's ledger.
+type Stops struct {
+	store                    *helperintent.Store
+	configID, workflow, host string
+	intent                   *helperintent.Intent
+	targets                  []helperintent.Target
+	seen                     map[string]bool // ID -> whether this run stopped it
+	persistErr               error
 }
 
-const maxStopTargets = 16
+func NewStops(store *helperintent.Store, configID, workflow string) *Stops {
+	return &Stops{store: store, configID: configID, workflow: workflow, seen: make(map[string]bool)}
+}
 
-func runWithCleanup(ctx context.Context, spec Spec, diagnostics io.Writer, restartTimeout time.Duration) (result borg.Result, runErr, cleanupErr error) {
-	if err := spec.validateSource(); err != nil {
-		return borg.Result{Outcome: borg.Failure, ExitCode: -1}, err, nil
+func (s *Stops) persist() error {
+	var err error
+	if s.intent == nil {
+		s.intent, err = s.store.BeginStops(s.configID, s.workflow, s.targets)
+	} else {
+		err = s.intent.WriteStops(s.targets)
 	}
-	if spec.BindSource != "" {
-		if err := checkRecursiveReadOnly(ctx); err != nil {
-			outcome := borg.Failure
-			if borg.IsCancellation(err) {
-				outcome = borg.Interrupted
-			}
-			return borg.Result{Outcome: outcome, ExitCode: -1}, err, nil
-		}
+	if err != nil {
+		s.persistErr = errors.Join(helperintent.ErrRecoveryRequired, helperintent.ErrPersistence, err)
 	}
-	consumers := make(map[string]volume.Consumer)
-	report := func(kind string, rows []volume.Consumer) {
-		if kind == "paused" {
-			for _, row := range rows {
-				fmt.Fprintf(diagnostics, "Auto-stop skipped paused container %s (%s)\n", config.DisplayText(row.Name), config.DisplayText(row.ID))
-			}
-		}
-		if observe, ok := ctx.Value(targetsObserverKey{}).(func(AutoStopEvent)); ok {
-			observe(AutoStopEvent{Volume: spec.Source(), Kind: kind, Consumers: rows})
-		}
+	return s.persistErr
+}
+
+func (s *Stops) docker(ctx context.Context, stdout, stderr io.Writer, args ...string) (issued bool, err error) {
+	cmd := exec.Command("docker", append([]string{"--host", s.host}, args...)...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err = borg.RunOwnedProcess(ctx, cmd)
+	return cmd.Process != nil, err
+}
+
+func (s *Stops) inspect(ctx context.Context, target string, diagnostics io.Writer) (volume.Consumer, error) {
+	if !volumeName.MatchString(target) {
+		return volume.Consumer{}, errors.New("invalid container target")
 	}
-	if spec.AutoStop {
-		result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
-		if len(spec.StopContainers) != 0 {
-			runErr = errors.New("auto stop and explicit stop targets are mutually exclusive")
-			return
-		}
-		if spec.IntentStore == nil || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
-			runErr = errors.New("container stops require a locked workflow and trusted local Docker socket")
-			return
-		}
-		rows, err := volume.Discover(ctx, spec.Source())
-		if err != nil {
-			runErr = fmt.Errorf("discover stop targets: %w", err)
-			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-				result.Outcome = borg.Interrupted
-			}
-			return
-		}
-		seen := make(map[string]bool)
-		var targets, paused []volume.Consumer
-		for _, row := range rows {
-			if !seen[row.ID] && (row.Running || row.Paused) {
-				seen[row.ID] = true
-				consumers[row.ID] = row
-				if row.Paused {
-					paused = append(paused, row)
-				} else {
-					spec.StopContainers = append(spec.StopContainers, row.ID)
-					targets = append(targets, row)
-				}
-			}
-		}
-		report("candidates", targets)
-		report("paused", paused)
+	var out bytes.Buffer
+	if _, err := s.docker(ctx, &out, diagnostics, "inspect", "--type", "container", "--format",
+		"{{.Id}} {{.State.Running}} {{.State.Paused}}", target); err != nil {
+		return volume.Consumer{}, fmt.Errorf("inspect stop target: %w", err)
 	}
-	if len(spec.StopContainers) == 0 {
-		result, runErr = runHelper(ctx, spec, diagnostics)
-		var helperCleanup *helperCleanupFailure
-		if errors.As(runErr, &helperCleanup) {
-			runErr, cleanupErr = helperCleanup.primary, helperCleanup.cleanup
-		}
-		return
+	fields := strings.Fields(out.String())
+	if len(fields) != 3 || len(fields[0]) != 64 ||
+		(fields[1] != "true" && fields[1] != "false") || (fields[2] != "true" && fields[2] != "false") {
+		return volume.Consumer{}, errors.New("invalid Docker target inspection")
 	}
-	result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
-	if !spec.AutoStop && len(spec.StopContainers) > maxStopTargets {
-		runErr = errors.New("too many stop targets")
-		return
+	if _, err := hex.DecodeString(fields[0]); err != nil {
+		return volume.Consumer{}, errors.New("invalid resolved container ID")
 	}
-	if spec.IntentStore == nil {
-		runErr = errors.New("container stops require a locked workflow")
-		return
+	return volume.Consumer{ID: fields[0], Name: target, Running: fields[1] == "true", Paused: fields[2] == "true"}, nil
+}
+
+func (s *Stops) Stop(ctx context.Context, spec StopSpec, diagnostics io.Writer) error {
+	if s.persistErr != nil {
+		return s.persistErr
 	}
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {
 		host = "unix:///var/run/docker.sock"
 	}
-	if !strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" {
-		runErr = errors.New("container stops require a trusted local Docker socket")
-		return
+	if s.store == nil || !strings.HasPrefix(host, "unix:///") || os.Getenv("CAIRN_DOCKER_TRUST_SHARED_PATHS") != "1" ||
+		(s.host != "" && s.host != host) {
+		return errors.New("docker_stop requires a locked workflow and a trusted local Docker socket")
 	}
-	record := helperintent.Record{Version: 1, HelperState: "not_created"}
-	var random [16]byte
-	if _, runErr = rand.Read(random[:]); runErr != nil {
-		return
+	s.host = host
+	source := spec.Source()
+	switch {
+	case spec.Volume != "" && spec.BindSource != "", source != "" && len(spec.Containers) != 0,
+		source == "" && len(spec.Containers) == 0, len(spec.Containers) > 16:
+		return errors.New("docker_stop requires one selector: containers (1–16), volume or bind_source")
+	case spec.Volume != "" && !volumeName.MatchString(spec.Volume):
+		return errors.New("invalid Docker volume name")
+	case spec.BindSource != "":
+		if err := volume.BindDirectory(spec.BindSource); err != nil {
+			return err
+		}
 	}
-	record.Helper = "cairn-helper-" + hex.EncodeToString(random[:])
-	seen := make(map[string]bool)
-	for _, target := range spec.StopContainers {
-		if target == "" || strings.HasPrefix(target, "-") || strings.ContainsAny(target, "\x00\n\r") {
-			runErr = errors.New("invalid container target")
-			return
+	report := func(kind string, rows []volume.Consumer) {
+		if observe, ok := ctx.Value(targetsObserverKey{}).(func(AutoStopEvent)); source != "" && ok {
+			observe(AutoStopEvent{Volume: source, Kind: kind, Consumers: rows})
 		}
-		var out bytes.Buffer
-		cmd := exec.Command("docker", "--host", host, "inspect", "--format", "{{.Id}} {{.State.Running}}", target)
-		cmd.Stdout, cmd.Stderr = &out, diagnostics
-		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
-			runErr = fmt.Errorf("inspect stop target: %w", runErr)
-			if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
-				result.Outcome = borg.Interrupted
-			}
-			return
-		}
-		fields := strings.Fields(out.String())
-		if len(fields) != 2 || len(fields[0]) != 64 || (fields[1] != "true" && fields[1] != "false") {
-			runErr = errors.New("invalid Docker target inspection")
-			return
-		}
-		if _, err := hex.DecodeString(fields[0]); err != nil || seen[fields[0]] {
-			runErr = errors.New("invalid or duplicate resolved container ID")
-			return
-		}
-		seen[fields[0]] = true
-		state := "initially_stopped"
-		if fields[1] == "true" {
-			state = "running"
-		}
-		record.Targets = append(record.Targets, helperintent.Target{ID: fields[0], State: state})
 	}
-	intent, err := spec.IntentStore.Begin(spec.ConfigID, spec.Workflow, record.Helper)
-	if err != nil {
-		runErr = err
-		if errors.Is(err, helperintent.ErrUncertain) {
-			runErr = errors.Join(err, borg.ErrProcessGroupNotStopped)
+	var targets []volume.Consumer
+	if source != "" {
+		rows, err := volume.Discover(ctx, source)
+		if err != nil {
+			return fmt.Errorf("discover stop targets: %w", err)
 		}
-		return
-	}
-	if err = intent.WriteRecord(record); err != nil {
-		runErr = err
-		return
-	}
-	spec.intent, spec.record = intent, &record
-	defer func() {
-		// A helper or client that may still be running can still use the volume.
-		if record.HelperState != "not_created" && record.HelperState != "removed" || errors.Is(runErr, borg.ErrProcessGroupNotStopped) || errors.Is(cleanupErr, borg.ErrProcessGroupNotStopped) {
-			cleanupErr = errors.Join(cleanupErr, helperintent.ErrRecoveryRequired, borg.ErrProcessGroupNotStopped,
-				errors.New("container restart skipped because Docker work may still be running"))
-			return
-		}
-		for i := range record.Targets {
-			target := &record.Targets[i]
-			if target.State != "stopped" {
+		seen := make(map[string]bool)
+		var candidates, paused []volume.Consumer
+		for _, row := range rows {
+			if seen[row.ID] {
 				continue
 			}
-			target.State = "restart_requested"
-			if err := intent.WriteRecord(record); err != nil {
-				cleanupErr = errors.Join(cleanupErr, err)
-				break
+			seen[row.ID] = true
+			targets = append(targets, row)
+			if row.Paused {
+				paused = append(paused, row)
+			} else if row.Running {
+				candidates = append(candidates, row)
 			}
-			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restartTimeout)
-			cmd := exec.Command("docker", "--host", host, "start", target.ID)
-			cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
-			err := borg.RunOwnedProcess(cleanupCtx, cmd)
-			cancel()
+		}
+		report("candidates", candidates)
+		if len(paused) != 0 {
+			report("paused", paused)
+		}
+	} else {
+		resolved := make(map[string]bool)
+		for _, target := range spec.Containers {
+			row, err := s.inspect(ctx, target, diagnostics)
 			if err != nil {
-				if cmd.Process == nil {
-					// The request was never issued; preserve the confirmed stop.
-					target.State = "stopped"
-					if persistErr := intent.WriteRecord(record); persistErr != nil {
-						cleanupErr = errors.Join(cleanupErr, err, persistErr)
-						break
-					}
-				}
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restart container %s: %w", target.ID, err), helperintent.ErrRecoveryRequired)
-				if errors.Is(err, borg.ErrProcessGroupNotStopped) {
-					break
-				}
-				continue
+				return err
 			}
-			target.State = "restarted"
-			if err := intent.WriteRecord(record); err != nil {
-				cleanupErr = errors.Join(cleanupErr, err)
-				break
+			if !resolved[row.ID] {
+				resolved[row.ID] = true
+				targets = append(targets, row)
 			}
 		}
-		for _, target := range record.Targets {
-			if target.State == "stop_requested" || target.State == "restart_requested" || target.State == "stopped" {
-				cleanupErr = errors.Join(cleanupErr, helperintent.ErrRecoveryRequired)
+	}
+	for _, row := range targets {
+		id := row.ID
+		if stopped, seen := s.seen[id]; seen {
+			if stopped && row.Running {
+				return fmt.Errorf("container %s was restarted outside the workflow", id)
 			}
-		}
-		if cleanupErr == nil {
-			cleanupErr = intent.Clear()
-		}
-	}()
-	for i := range record.Targets {
-		target := &record.Targets[i]
-		if target.State != "running" {
 			continue
 		}
-		if spec.AutoStop {
-			var out bytes.Buffer
-			cmd := exec.Command("docker", "--host", host, "inspect", "--format", "{{.State.Running}} {{.State.Paused}}", target.ID)
-			cmd.Stdout, cmd.Stderr = &out, diagnostics
-			if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
-				runErr = fmt.Errorf("recheck stop target: %w", runErr)
-				if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
-					result.Outcome = borg.Interrupted
-				}
-				return
+		if row.Running && !row.Paused {
+			state, err := s.inspect(ctx, id, diagnostics)
+			if err != nil {
+				return err
 			}
-			fields := strings.Fields(out.String())
-			if len(fields) != 2 || (fields[0] != "true" && fields[0] != "false") || (fields[1] != "true" && fields[1] != "false") {
-				runErr = errors.New("invalid Docker target state")
-				return
+			if state.ID != id {
+				return errors.New("Docker stop target changed during discovery")
 			}
-			if fields[0] == "false" || fields[1] == "true" {
-				target.State = "skipped"
-				if runErr = intent.WriteRecord(record); runErr != nil {
-					return
-				}
-				if fields[1] == "true" {
-					report("paused", []volume.Consumer{consumers[target.ID]})
-				}
-				continue
+			row.Running, row.Paused = state.Running, state.Paused
+			if row.Paused {
+				report("paused", []volume.Consumer{row})
 			}
 		}
-		target.State = "stop_requested"
-		if runErr = intent.WriteRecord(record); runErr != nil {
-			return
+		s.seen[id] = false
+		if row.Paused {
+			fmt.Fprintf(diagnostics, "Docker stop skipped paused container %s (%s)\n", config.DisplayText(row.Name), config.DisplayText(id))
+			continue
 		}
-		cmd := exec.Command("docker", "--host", host, "stop", target.ID)
-		cmd.Stdout, cmd.Stderr = io.Discard, diagnostics
-		if runErr = borg.RunOwnedProcess(ctx, cmd); runErr != nil {
-			runErr = errors.Join(fmt.Errorf("stop container %s: %w", target.ID, runErr), helperintent.ErrRecoveryRequired)
-			if ctx.Err() != nil && errors.Is(runErr, ctx.Err()) {
-				result.Outcome = borg.Interrupted
+		if !row.Running {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.targets = append(s.targets, helperintent.Target{ID: id, State: "stop_requested"})
+		target := &s.targets[len(s.targets)-1]
+		if err := s.persist(); err != nil {
+			return err
+		}
+		issued, err := s.docker(ctx, io.Discard, diagnostics, "stop", id)
+		if err != nil {
+			err = fmt.Errorf("stop container %s: %w", id, err)
+			if issued {
+				return errors.Join(err, helperintent.ErrRecoveryRequired)
 			}
-			return
+			target.State = "not_stopped"
+			return errors.Join(err, s.persist())
 		}
 		target.State = "stopped"
-		if runErr = intent.WriteRecord(record); runErr != nil {
-			return
+		if err := s.persist(); err != nil {
+			return err
 		}
-		if spec.AutoStop {
-			report("stopped", []volume.Consumer{consumers[target.ID]})
+		s.seen[id] = true
+		fmt.Fprintf(diagnostics, "Stopped container %s\n", id)
+		report("stopped", []volume.Consumer{row})
+	}
+	return nil
+}
+
+func (s *Stops) Restart(ctx context.Context, diagnostics io.Writer) error {
+	if s.persistErr != nil || s.intent == nil {
+		return s.persistErr
+	}
+	if err := s.store.CheckHelpers(s.configID, s.workflow); err != nil {
+		return errors.Join(fmt.Errorf("container restart blocked by outstanding Docker helper work: %w", err),
+			helperintent.ErrRecoveryRequired, borg.ErrProcessGroupNotStopped)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var cleanupErr error
+	for i := range s.targets {
+		target := &s.targets[i]
+		switch target.State {
+		case "stop_requested", "restart_requested":
+			cleanupErr = errors.Join(cleanupErr, helperintent.ErrRecoveryRequired)
+			continue
+		case "stopped":
+		default:
+			continue
 		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(cleanupErr, err, helperintent.ErrRecoveryRequired)
+		}
+		target.State = "restart_requested"
+		if err := s.persist(); err != nil {
+			return errors.Join(cleanupErr, err)
+		}
+		requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		issued, err := s.docker(requestCtx, io.Discard, diagnostics, "start", target.ID)
+		cancel()
+		if err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("restart container %s: %w", target.ID, err), helperintent.ErrRecoveryRequired)
+			if !issued {
+				target.State = "stopped"
+				if err := s.persist(); err != nil {
+					return errors.Join(cleanupErr, err)
+				}
+			}
+			if errors.Is(err, borg.ErrProcessGroupNotStopped) {
+				return cleanupErr
+			}
+			continue
+		}
+		target.State = "restarted"
+		if err := s.persist(); err != nil {
+			return errors.Join(cleanupErr, err)
+		}
+		fmt.Fprintf(diagnostics, "Restarted container %s\n", target.ID)
 	}
-	result, runErr = runHelper(ctx, spec, diagnostics)
-	var helperCleanup *helperCleanupFailure
-	if errors.As(runErr, &helperCleanup) {
-		runErr, cleanupErr = helperCleanup.primary, helperCleanup.cleanup
+	if cleanupErr != nil {
+		return cleanupErr
 	}
-	return
+	return s.intent.Clear()
 }

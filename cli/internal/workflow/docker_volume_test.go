@@ -30,7 +30,7 @@ func TestRestartFailureIsSeparateFromBackupOutcome(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	script := fmt.Sprintf(`#!/bin/sh
 case "$3" in
- inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+ inspect) if [ "$4" = --type ]; then echo '%s true false'; else echo 'exited 0'; fi ;;
  start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null ;;
 esac
 exit 0
@@ -49,10 +49,10 @@ exit 0
 	cleanupTask := func(name string) Task {
 		return Task{Type: "command", Command: &Command{Program: "touch", Args: []string{filepath.Join(dir, name)}, Timeout: time.Second}}
 	}
-	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
-		Image: "cairn:test", Volume: "data", StopContainers: []string{"app"},
+	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_stop", DockerStop: &dockerhelper.StopSpec{Containers: []string{"app"}}}}, {{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
+		Image: "cairn:test", Volume: "data",
 		Request: dockerhelper.Request{Args: []string{"create"}, Dir: "/cairn-volume"},
-	}}}, {cleanupTask("later")}}, OnFailure: []Task{cleanupTask("on-failure")}, Finally: []Task{cleanupTask("finally")}}
+	}}}, {cleanupTask("later")}}, OnFailure: []Task{cleanupTask("on-failure")}, Finally: []Task{{Type: "docker_restart_stopped"}, cleanupTask("finally")}}
 	var events []lifecycle.Event
 	ctx := lifecycle.WithObserver(context.Background(), func(event lifecycle.Event) error {
 		events = append(events, event)
@@ -60,28 +60,28 @@ exit 0
 	})
 	result, err := (Executor{}).RunLocked(ctx, identity, plan)
 	var cleanup *CleanupError
-	if result.Outcome != borg.Failure || !errors.As(err, &cleanup) || result.Stages[0][0].Result.Outcome != borg.Success || result.Stages[0][0].Err != nil || result.Stages[0][0].CleanupErr == nil {
+	if result.Outcome != borg.Success || !errors.As(err, &cleanup) || result.Stages[1][0].Result.Outcome != borg.Success || result.Stages[1][0].Err != nil ||
+		result.Stages[1][0].CleanupErr != nil || len(result.Cleanup) != 2 || result.Cleanup[0].Err == nil {
 		t.Fatalf("result %+v, error %v", result, err)
 	}
-	for _, name := range []string{"on-failure", "finally"} {
+	for _, name := range []string{"later", "finally"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("%s did not run: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "later")); !os.IsNotExist(err) {
-		t.Fatalf("later stage ran: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "on-failure")); !os.IsNotExist(err) {
+		t.Fatalf("on_failure ran: %v", err)
 	}
 	seen := map[lifecycle.Kind]lifecycle.Outcome{}
 	for _, e := range events {
-		if e.Kind == lifecycle.TaskFinished && e.Stage != 1 {
+		if e.Kind == lifecycle.TaskFinished && e.Stage != 2 || e.Kind == lifecycle.CleanupFinished && e.Operation != "docker_restart_stopped" {
 			continue
 		}
 		seen[e.Kind] = e.Outcome
 	}
 	for kind, want := range map[lifecycle.Kind]lifecycle.Outcome{
-		lifecycle.TaskFinished: lifecycle.Success, lifecycle.TaskCleanupFailed: lifecycle.Failure,
-		lifecycle.StageFinished: lifecycle.Failure, lifecycle.RunFinished: lifecycle.Failure,
-		lifecycle.StageSkipped: lifecycle.Skipped,
+		lifecycle.TaskFinished: lifecycle.Success, lifecycle.CleanupFinished: lifecycle.Failure,
+		lifecycle.StageFinished: lifecycle.Success, lifecycle.RunFinished: lifecycle.Success,
 	} {
 		if seen[kind] != want {
 			t.Fatalf("event %s: got %q want %q: %+v", kind, seen[kind], want, events)
@@ -101,7 +101,7 @@ func TestInterruptedBackupWithRestartFailure(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	script := fmt.Sprintf(`#!/bin/sh
 case "$3" in
- inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+ inspect) if [ "$4" = --type ]; then echo '%s true false'; else echo 'exited 0'; fi ;;
  start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null; echo ready >&2; exec sleep 30 ;;
 esac
 exit 0
@@ -120,16 +120,16 @@ exit 0
 	cleanup := func(name string) Task {
 		return Task{Type: "command", Command: &Command{Program: "touch", Args: []string{filepath.Join(dir, name)}, Timeout: time.Second}}
 	}
-	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
-		Image: "cairn:test", Volume: "data", StopContainers: []string{"app"},
+	plan := Plan{Name: "job", Stages: [][]Task{{{Type: "docker_stop", DockerStop: &dockerhelper.StopSpec{Containers: []string{"app"}}}}, {{Type: "docker_volume_backup", Docker: &dockerhelper.Spec{
+		Image: "cairn:test", Volume: "data",
 		Request: dockerhelper.Request{Args: []string{"create"}, Dir: "/cairn-volume"},
-	}}}}, OnFailure: []Task{cleanup("on-failure")}, Finally: []Task{cleanup("finally")}}
+	}}}}, OnFailure: []Task{cleanup("on-failure")}, Finally: []Task{{Type: "docker_restart_stopped"}, cleanup("finally")}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	result, err := (Executor{Stderr: cancelOnCommandOutput{cancel, "ready"}}).RunLocked(ctx, identity, plan)
 	var cleanupError *CleanupError
 	if result.Outcome != borg.Interrupted || !errors.Is(err, context.Canceled) || !errors.As(err, &cleanupError) ||
-		result.Stages[0][0].Result.Outcome != borg.Interrupted {
+		result.Stages[1][0].Result.Outcome != borg.Interrupted {
 		t.Fatalf("result %+v, error %v", result, err)
 	}
 	for _, name := range []string{"on-failure", "finally"} {
@@ -225,7 +225,7 @@ workflows:
   job:
     stages:
       - tasks:
-          - {type: docker_volume_backup, repository: local, volume: app-data, image: cairn:test, archive_name: daily, exclude: ['*.tmp'], stop_containers: [app, worker]}
+          - {type: docker_volume_backup, repository: local, volume: app-data, image: cairn:test, archive_name: daily, exclude: ['*.tmp']}
 `
 	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
 		t.Fatal(err)
@@ -241,75 +241,8 @@ workflows:
 	task := plan.Stages[0][0]
 	if task.Docker == nil || task.Docker.LocalRepository != filepath.Join(dir, "repo") ||
 		task.Docker.Request.Access.PassphraseFile != filepath.Join(dir, "pass") ||
-		strings.Join(task.Docker.StopContainers, ",") != "app,worker" ||
 		!strings.Contains(strings.Join(task.Docker.Request.Args, " "), filepath.Join(dir, "repo")+"::daily") {
 		t.Fatalf("unexpected helper request: %+v", task.Docker)
-	}
-}
-
-func TestStopContainerSchema(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	template := `version: 1
-repositories: {local: {location: ./repo}}
-workflows:
-  job:
-    stages:
-      - tasks:
-          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: daily, stop_containers: %s}
-`
-	for _, tc := range []struct {
-		value string
-		valid bool
-	}{{"[]", true}, {"[app, worker]", true}, {"[app, app]", false}, {"['-bad']", false}, {"['']", false}, {"not-a-list", false},
-		{"[a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q]", false}} {
-		if err := os.WriteFile(path, []byte(fmt.Sprintf(template, tc.value)), 0600); err != nil {
-			t.Fatal(err)
-		}
-		_, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
-		if (err == nil) != tc.valid {
-			t.Errorf("%s: %v", tc.value, err)
-		}
-	}
-}
-
-func TestAutoStopSchemaAndPreparation(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	template := `version: 1
-repositories: {local: {location: ./repo}}
-workflows:
-  job:
-    stages:
-      - tasks:
-          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: daily%s}
-`
-	for _, tc := range []struct {
-		options     string
-		valid, auto bool
-	}{
-		{"", true, false},
-		{", auto_stop: true", true, true},
-		{", auto_stop: false, stop_containers: [app]", true, false},
-		{", auto_stop: true, stop_containers: [app]", false, false},
-		{", auto_stop: true, stop_containers: []", false, false},
-		{", auto_stop: invalid", false, false},
-	} {
-		if err := os.WriteFile(path, []byte(fmt.Sprintf(template, tc.options)), 0600); err != nil {
-			t.Fatal(err)
-		}
-		selected, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
-		if (err == nil) != tc.valid {
-			t.Errorf("%q: %v", tc.options, err)
-			continue
-		}
-		if !tc.valid {
-			continue
-		}
-		plan, err := Prepare(selected, "job", time.Now())
-		if err != nil || plan.Stages[0][0].Docker.AutoStop != tc.auto {
-			t.Fatalf("%q: %+v %v", tc.options, plan, err)
-		}
 	}
 }
 
@@ -327,10 +260,10 @@ func TestLockedWorkflowRejectsParallelDockerTasksWithStops(t *testing.T) {
 	}
 	plan := Plan{Name: "job", Stages: [][]Task{{
 		{Docker: &dockerhelper.Spec{Volume: "one"}},
-		{Docker: &dockerhelper.Spec{Volume: "two", AutoStop: true}},
+		{Type: "docker_stop", DockerStop: &dockerhelper.StopSpec{Volume: "two"}},
 	}}}
 	result, err := (Executor{}).RunLocked(t.Context(), identity, plan)
-	if err == nil || !strings.Contains(err.Error(), "inline Docker stops") || len(result.Stages) != 0 {
+	if err == nil || !strings.Contains(err.Error(), "no concurrent Docker backups") || len(result.Stages) != 0 {
 		t.Fatalf("parallel helpers with stops: %+v, %v", result, err)
 	}
 }

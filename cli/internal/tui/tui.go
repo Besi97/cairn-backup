@@ -219,7 +219,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		switch {
-		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && m.selectedTask().Type == "docker_volume_backup":
+		case msg.Code == 'v' && (m.page == workflowPage || m.page == taskPage) && hasDockerSource(m.selectedTask().Task):
 			m.volumeJob++
 			m.volumeJobKind = volumeInspector
 			m.volumePending, m.volumeLoading = m.selectedTask().Volume, true
@@ -265,8 +265,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			var names []string
 			for _, stage := range manual.Plan.Stages {
 				for _, task := range stage {
-					if task.Docker != nil && task.Docker.AutoStop {
-						names = append(names, task.Docker.Source())
+					if task.DockerStop != nil && task.DockerStop.Source() != "" {
+						names = append(names, task.DockerStop.Source())
 					}
 				}
 			}

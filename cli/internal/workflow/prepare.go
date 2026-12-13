@@ -41,6 +41,7 @@ type Task struct {
 	Drill      *drill.Options
 	Command    *Command
 	Docker     *dockerhelper.Spec
+	DockerStop *dockerhelper.StopSpec
 }
 
 type Command struct {
@@ -68,6 +69,10 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 		plan.OnFailure = append(plan.OnFailure, prepared)
 	}
 	for i, task := range definition.Finally {
+		if task.Type == "docker_restart_stopped" {
+			plan.Finally = append(plan.Finally, Task{Type: task.Type, Scope: "restart containers stopped by this run after Docker helper cleanup"})
+			continue
+		}
 		prepared, err := prepareCommand(task, selected.Directory)
 		if err != nil {
 			return Plan{}, fmt.Errorf("finally task %d: %w", i+1, err)
@@ -77,6 +82,15 @@ func Prepare(selected *config.Config, name string, now time.Time) (Plan, error) 
 	for i, stage := range definition.Stages {
 		tasks := make([]Task, 0, len(stage.Tasks))
 		for j, task := range stage.Tasks {
+			if task.Type == "docker_stop" {
+				stop := &dockerhelper.StopSpec{Containers: append([]string(nil), task.Containers...), Volume: task.Volume, BindSource: task.BindSource}
+				scope := "trusted Docker stop: " + strings.Join(stop.Containers, ", ")
+				if source := stop.Source(); source != "" {
+					scope = "stop running Docker consumers of " + config.DisplayText(source)
+				}
+				tasks = append(tasks, Task{Type: task.Type, Scope: scope, DockerStop: stop})
+				continue
+			}
 			if task.Type == "command" || task.Type == "shell" || task.Type == "docker_exec" {
 				prepared, err := prepareCommand(task, selected.Directory)
 				if err != nil {
@@ -164,7 +178,7 @@ func prepareTask(task config.Task, repository config.Repository, directory strin
 			return Task{}, err
 		}
 		prepared.Request.Access.Passphrase = repository.Passphrase
-		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, BindSource: task.BindSource, LocalRepository: local, StopContainers: append([]string(nil), task.StopContainers...), AutoStop: task.AutoStop,
+		result.Docker = &dockerhelper.Spec{Image: image, Volume: task.Volume, BindSource: task.BindSource, LocalRepository: local,
 			Request: dockerhelper.Request{Args: prepared.Request.Args, Dir: "/cairn-volume", Access: prepared.Request.Access}}
 		result.Scope = "archive template: " + prepared.Archive + "; live Docker volume (not a snapshot)"
 		if task.BindSource != "" {

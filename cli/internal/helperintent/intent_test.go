@@ -260,7 +260,7 @@ func TestPersistenceFailureClassification(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dir.Close()
-	err = persist(file, dir, "cairn-test")
+	err = persist(file, dir, []byte("cairn-test"))
 	if !errors.Is(err, ErrPersistence) || !errors.Is(err, ErrRecoveryRequired) || !errors.Is(err, syscall.ENOSPC) {
 		t.Fatalf("persistence error lost classification or cause: %v", err)
 	}
@@ -273,20 +273,25 @@ func TestFailedRecordUpdateRetainsPreviousMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("a", 64)
-	intent, err := store.Begin(id, "job", "cairn-test")
+	targets := []Target{{ID: strings.Repeat("b", 64), State: "stop_requested"}}
+	intent, err := store.BeginStops(id, "job", targets)
 	if err != nil {
 		t.Fatal(err)
 	}
-	record := Record{Version: 1, Helper: "cairn-test", HelperState: "not_created",
-		Targets: []Target{{ID: strings.Repeat("b", 64), State: "stop_requested"}}}
-	if err := intent.WriteRecord(record); err != nil {
-		t.Fatal(err)
+	if _, err := store.BeginStops(id, "job", nil); !errors.Is(err, ErrUncertain) {
+		t.Fatalf("existing ledger overwritten: %v", err)
+	}
+	if err := store.CheckHelpers(id, "job"); err != nil {
+		t.Fatalf("stop ledger treated as a helper: %v", err)
+	}
+	if !errors.Is(store.CheckConfig(id), ErrUncertain) {
+		t.Fatal("agent guard missed stop ledger")
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	record.Targets[0].State = "stopped"
-	if err := intent.WriteRecord(record); !errors.Is(err, ErrPersistence) || !errors.Is(err, ErrRecoveryRequired) {
+	targets[0].State = "stopped"
+	if err := intent.WriteStops(targets); !errors.Is(err, ErrPersistence) || !errors.Is(err, ErrRecoveryRequired) {
 		t.Fatalf("update error: %v", err)
 	}
 	reopened, err := Open(state)
@@ -297,7 +302,7 @@ func TestFailedRecordUpdateRetainsPreviousMarker(t *testing.T) {
 	if !errors.Is(reopened.CheckWorkflow(id, "job"), ErrUncertain) {
 		t.Fatal("failed update lost guard")
 	}
-	files, err := filepath.Glob(filepath.Join(state, "cairn-helper-intents", "*.intent"))
+	files, err := filepath.Glob(filepath.Join(state, "cairn-helper-intents", "*.stops"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("markers %v: %v", files, err)
 	}

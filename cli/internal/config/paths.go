@@ -113,6 +113,9 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 		}{{"on_failure", workflow.OnFailure}, {"finally", workflow.Finally}} {
 			for ti := range cleanup.tasks {
 				task := &cleanup.tasks[ti]
+				if task.Type == "docker_restart_stopped" {
+					continue
+				}
 				fields := []string{"workflows", name, cleanup.name, strconv.Itoa(ti)}
 				if task.TimeoutSeconds == 0 {
 					task.TimeoutSeconds = DefaultCommandTimeoutSeconds
@@ -139,6 +142,9 @@ func (config *Config) resolve(home string, doc *yaml.Node) error {
 		for si := range workflow.Stages {
 			for ti := range workflow.Stages[si].Tasks {
 				task := &workflow.Stages[si].Tasks[ti]
+				if task.Type == "docker_stop" {
+					continue
+				}
 				fields := []string{"workflows", name, "stages", strconv.Itoa(si), "tasks", strconv.Itoa(ti)}
 				if task.Type == "command" || task.Type == "shell" || task.Type == "docker_exec" {
 					if task.TimeoutSeconds == 0 {

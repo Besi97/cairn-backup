@@ -119,9 +119,11 @@ func (m Model) taskDetail() string {
 	}
 	if t.Type == "docker_volume_backup" {
 		detail += "\n\n" + section("Docker helper", "Backs up the live source, not a snapshot. Helper cleanup is part of the task; removal may fail or require manual recovery.")
-		if len(t.StopContainers) > 0 || t.AutoStop {
-			detail += "\n\n" + section("Container cleanup", "Successful stop requests are followed by restart attempts during task cleanup; recovery may be required. Coordinate external state changes: checks and Docker stops are not atomic.")
-		}
+	}
+	if t.Type == "docker_stop" {
+		detail += "\n\n" + section("Container cleanup", "Finally restarts containers this run stopped, after Docker helper cleanup. Coordinate external state changes: checks and Docker stops are not atomic.")
+	}
+	if hasDockerSource(t.Task) {
 		source, label := t.Volume, "Volume consumers"
 		if t.BindSource != "" {
 			source, label = t.BindSource, "Bind source consumers"
@@ -129,6 +131,10 @@ func (m Model) taskDetail() string {
 		detail += "\n\n" + section(label, m.volumeDetails(source))
 	}
 	return detail
+}
+
+func hasDockerSource(t config.Task) bool {
+	return (t.Type == "docker_volume_backup" || t.Type == "docker_stop") && (t.Volume != "" || t.BindSource != "")
 }
 
 func (m Model) repositoryInfo(name string) string {

@@ -28,6 +28,7 @@ type helperContextKey struct{}
 type helperContext struct {
 	store              *helperintent.Store
 	configID, workflow string
+	stops              *dockerhelper.Stops
 }
 
 type TaskResult struct {
@@ -104,21 +105,41 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 	}
 	defer lock.Close()
 	var intents *helperintent.Store
-	hasDocker := false
+	var hasDocker, hasStops bool
 	for i, stage := range plan.Stages {
-		dockerTasks, inlineStops := 0, false
+		backups, stops := 0, 0
 		for _, task := range stage {
+			if task.Type == "docker_restart_stopped" {
+				return failed, errors.New("docker_restart_stopped is only allowed in finally")
+			}
 			if task.Docker != nil {
-				dockerTasks++
-				inlineStops = inlineStops || task.Docker.AutoStop || len(task.Docker.StopContainers) != 0
+				backups++
+			}
+			if task.DockerStop != nil {
+				stops++
 			}
 		}
-		if dockerTasks > 1 && inlineStops {
-			return failed, fmt.Errorf("stage %d: inline Docker stops require a sole Docker backup in the stage", i+1)
+		if stops > 1 || stops != 0 && backups != 0 {
+			return failed, fmt.Errorf("stage %d: at most one docker_stop and no concurrent Docker backups", i+1)
 		}
-		hasDocker = hasDocker || dockerTasks > 0
+		hasDocker = hasDocker || backups > 0
+		hasStops = hasStops || stops > 0
 	}
-	if hasDocker {
+	restarts := 0
+	for _, task := range plan.OnFailure {
+		if task.Type == "docker_restart_stopped" {
+			return failed, errors.New("docker_restart_stopped is only allowed in finally")
+		}
+	}
+	for _, task := range plan.Finally {
+		if task.Type == "docker_restart_stopped" {
+			restarts++
+		}
+	}
+	if hasStops && restarts != 1 || !hasStops && restarts != 0 {
+		return failed, errors.New("exactly one docker_restart_stopped in finally is required with docker_stop, and only with docker_stop")
+	}
+	if hasDocker || hasStops {
 		intents, err = helperintent.OpenDefault()
 	} else {
 		intents, err = helperintent.OpenExisting()
@@ -132,7 +153,11 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 			return failed, fmt.Errorf("workflow helper safety check: %w", err)
 		}
 	}
-	ctx = context.WithValue(ctx, helperContextKey{}, helperContext{intents, identity.Digest(), plan.Name})
+	guard := helperContext{store: intents, configID: identity.Digest(), workflow: plan.Name}
+	if hasStops {
+		guard.stops = dockerhelper.NewStops(intents, guard.configID, guard.workflow)
+	}
+	ctx = context.WithValue(ctx, helperContextKey{}, guard)
 	files := []*os.File{lock}
 	if e.AgentLock != nil {
 		files = append(files, e.AgentLock)
@@ -199,16 +224,19 @@ func (e Executor) run(ctx context.Context, plan Plan, events *lifecycle.Run, pre
 				if blocked {
 					runErr = errors.Join(runErr, &CleanupError{Err: fmt.Errorf("%s cleanup skipped: process group did not stop", phase.name)})
 					for j := i; j < len(phase.tasks); j++ {
-						events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, CleanupPhase: phase.name, Task: j + 1, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
+						events.Emit(lifecycle.Event{Kind: lifecycle.CleanupSkipped, CleanupPhase: phase.name, Task: j + 1, Operation: phase.tasks[j].Type, Outcome: lifecycle.Skipped, Reason: lifecycle.ProcessNotStopped})
 					}
 					break
 				}
 				label := fmt.Sprintf("workflow %q %s task %d", plan.Name, phase.name, i+1)
 				events.Emit(lifecycle.Event{Kind: lifecycle.CleanupStarted, CleanupPhase: phase.name, Task: i + 1, Operation: task.Type})
 				var cleaned TaskResult
-				if task.Command == nil {
+				switch {
+				case task.Type == "docker_restart_stopped" && phase.name == "finally":
+					cleaned = restartStopped(cleanupCtx, e.Output, label)
+				case task.Command == nil:
 					cleaned = TaskResult{Result: borg.Result{Outcome: borg.Failure, ExitCode: -1}, Err: errors.New("invalid cleanup command")}
-				} else {
+				default:
 					cleaned.Result, cleaned.Err = runCommand(cleanupCtx, e.Runner, e.Output, label, task.Command)
 				}
 				result.Cleanup = append(result.Cleanup, cleaned)
@@ -344,6 +372,22 @@ func skipRun(events *lifecycle.Run, plan Plan, reason lifecycle.Reason) {
 	events.Emit(lifecycle.Event{Kind: lifecycle.RunSkipped, Outcome: lifecycle.Skipped, Reason: reason})
 }
 
+func restartStopped(ctx context.Context, output *Output, label string) TaskResult {
+	guard, _ := ctx.Value(helperContextKey{}).(helperContext)
+	result := TaskResult{Result: borg.Result{Outcome: borg.Success, ExitCode: 0}}
+	diagnostics := display.NewLines(output.Writer(false, display.Label("cairn", label)))
+	if guard.stops == nil {
+		result.Err = errors.New("docker_restart_stopped requires a locked workflow with docker_stop")
+	} else {
+		result.Err = guard.stops.Restart(ctx, diagnostics)
+	}
+	result.Err = errors.Join(result.Err, diagnostics.Flush(), output.Err())
+	if result.Err != nil {
+		result.Result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
+	}
+	return result
+}
+
 func runTask(ctx context.Context, runner OperationRunner, output *Output, id display.TaskID, attribution string, task Task) TaskResult {
 	failed := TaskResult{Result: borg.Result{Outcome: borg.Failure, ExitCode: -1}}
 	if err := ctx.Err(); err != nil {
@@ -355,7 +399,11 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 		failed.Err = err
 		return failed
 	}
-	diagnostics := display.NewLines(output.Writer(false, display.Label("borg", attribution)))
+	component := "borg"
+	if task.DockerStop != nil {
+		component = "cairn"
+	}
+	diagnostics := display.NewLines(output.Writer(false, display.Label(component, attribution)))
 	var result borg.Result
 	var err error
 	var cleanupErr error
@@ -371,6 +419,20 @@ func runTask(ctx context.Context, runner OperationRunner, output *Output, id dis
 			spec := *task.Docker
 			spec.IntentStore, spec.ConfigID, spec.Workflow = guard.store, guard.configID, guard.workflow
 			result, err, cleanupErr = dockerhelper.RunWithCleanup(ctx, spec, diagnostics)
+		}
+	} else if task.DockerStop != nil {
+		guard, _ := ctx.Value(helperContextKey{}).(helperContext)
+		result = borg.Result{Outcome: borg.Success, ExitCode: 0}
+		if guard.stops == nil {
+			err = errors.New("docker_stop requires a locked workflow")
+		} else {
+			err = guard.stops.Stop(ctx, *task.DockerStop, diagnostics)
+		}
+		if err != nil {
+			result = borg.Result{Outcome: borg.Failure, ExitCode: -1}
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				result.Outcome = borg.Interrupted
+			}
 		}
 	} else if task.Drill != nil {
 		borgRunner, ok := runner.(borg.Runner)

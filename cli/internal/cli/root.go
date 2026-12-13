@@ -98,7 +98,7 @@ func reportInterruption(ctx context.Context, stderr io.Writer, err error) int {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 	} else if errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) ||
 		errors.Is(err, helperintent.ErrPersistence) || errors.As(err, &inspect) {
-		fmt.Fprintln(stderr, "Error: Docker helper intent may require manual recovery. Check Docker and the helper intent records before rerunning.")
+		fmt.Fprintln(stderr, "Error: Docker work may require manual recovery. Check Docker and the records in cairn-helper-intents before rerunning.")
 	}
 	return 128 + int(cancellation.From(ctx))
 }
