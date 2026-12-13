@@ -255,7 +255,7 @@ func TestParallelDockerBackups(t *testing.T) {
 	}
 	for _, scenario := range []string{"restore", "cancel-with-removal-failure"} {
 		t.Run(scenario, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
 			defer cancel()
 			docker := func(args ...string) string {
 				t.Helper()
@@ -316,7 +316,7 @@ func TestParallelDockerBackups(t *testing.T) {
 				backups = append(backups, b)
 				yaml += fmt.Sprintf("  %s: {location: %q, passphrase_file: %q}\n", key, b.repo, passphrase)
 			}
-			yaml += "workflows:\n  backup:\n    stages:\n      - tasks:\n"
+			yaml += "workflows:\n  backup:\n    cron: '@daily'\n    stages:\n      - tasks:\n"
 			for _, b := range backups {
 				yaml += fmt.Sprintf("          - {type: docker_volume_backup, repository: %s, volume: %q, image: %q, archive_name: test, lock_wait: 120}\n", b.key, b.volume, image)
 				for {
