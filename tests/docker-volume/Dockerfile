@@ -1,4 +1,4 @@
-FROM golang:1.27.4-trixie
+FROM golang:1.27.5-trixie
 RUN apt-get update \
     && apt-get install -y --no-install-recommends docker.io docker-cli iptables \
     && rm -rf /var/lib/apt/lists/*

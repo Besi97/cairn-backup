@@ -1,4 +1,4 @@
-FROM golang:1.27.4-trixie AS build
+FROM golang:1.27.5-trixie AS build
 WORKDIR /src
 COPY cli/go.mod cli/go.sum ./
 RUN go mod download

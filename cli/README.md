@@ -502,7 +502,7 @@ outcomes rather than Cairn argument-parsing failures.
 
 ## Development
 
-Use Go 1.27.4 or later and Make. Run from this directory:
+Use Go 1.27.5 or later and Make. Run from this directory:
 
 ```sh
 make build
