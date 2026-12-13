@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Besi97/cairn-backup/cli/internal/borg"
 	"github.com/Besi97/cairn-backup/cli/internal/display"
@@ -15,10 +16,16 @@ type DestinationResult struct {
 	Outcome    lifecycle.Outcome
 }
 
+// ErrMultiRepositoryPassphraseFD identifies a credential setup that would use a shared descriptor.
+var ErrMultiRepositoryPassphraseFD = errors.New("multi-repository backups cannot use inherited BORG_PASSPHRASE_FD; configure passphrase_file for each destination that relies on it")
+
 func runBackupDestinations(ctx context.Context, runner OperationRunner, output *Output, id display.TaskID,
 	events *lifecycle.Run, name string, event lifecycle.Event, task Task,
 ) TaskResult {
 	combined := TaskResult{Result: borg.Result{Outcome: borg.Success, ExitCode: -1}}
+	rejectDescriptor := len(task.Destinations) > 1 && slices.ContainsFunc(task.Destinations, func(destination BackupDestination) bool {
+		return destination.Request.UsesInheritedPassphraseFD()
+	})
 	var stop lifecycle.Reason
 	for _, destination := range task.Destinations {
 		event.Repository = destination.Repository
@@ -26,6 +33,11 @@ func runBackupDestinations(ctx context.Context, runner OperationRunner, output *
 			stop = lifecycle.Cancelled
 			combined.Result.Outcome = borg.Interrupted
 			combined.Err = errors.Join(combined.Err, err)
+		}
+		if stop == "" && rejectDescriptor {
+			stop = lifecycle.Unavailable
+			combined.Result.Outcome = borg.Failure
+			combined.Err = ErrMultiRepositoryPassphraseFD
 		}
 		if stop != "" {
 			event.Kind, event.Outcome, event.Reason = lifecycle.DestinationSkipped, lifecycle.Skipped, stop

@@ -24,6 +24,23 @@ type AccessOptions struct {
 	SSH            bool
 }
 
+// UsesInheritedPassphraseFD reports whether the descriptor wins credential
+// precedence for this request, without validating or consuming it.
+func (req Request) UsesInheritedPassphraseFD() bool {
+	if req.Access.Passphrase != nil || req.Access.PassphraseFile != "" {
+		return false
+	}
+	hasEnv := func(key string) bool {
+		if _, ok := req.Env[key]; ok {
+			return true
+		}
+		_, ok := os.LookupEnv(key)
+		return ok
+	}
+	// As in prepareAccess, even empty higher-priority values override the FD.
+	return hasEnv("BORG_PASSPHRASE_FD") && !hasEnv("BORG_PASSPHRASE") && !hasEnv("BORG_PASSCOMMAND")
+}
+
 type preparedAccess struct {
 	env   []string
 	files []*os.File

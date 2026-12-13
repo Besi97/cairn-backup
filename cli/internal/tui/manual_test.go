@@ -34,6 +34,9 @@ func TestManualShowsBackupDestinations(t *testing.T) {
 	m.selected.Workflows["alpha"].Stages[0].Tasks[0] = config.Task{
 		Type: "backup", Repositories: []string{"offsite", "repo"}, ArchiveName: "snapshot", Sources: []string{"."},
 	}
+	definition := m.selected.Workflows["alpha"]
+	definition.Stages = append(definition.Stages, definition.Stages[0])
+	m.selected.Workflows["alpha"] = definition
 	m.runs.run = func(ctx context.Context, manual workflow.Manual) (workflow.Result, error) {
 		runner := manualOperation(func(_ context.Context, req borg.Request) (borg.Result, error) {
 			if strings.Contains(strings.Join(req.Args, " "), "/offsite::") {
@@ -52,8 +55,40 @@ func TestManualShowsBackupDestinations(t *testing.T) {
 	<-m.runs.done
 	next, _ := m.Update(cmd())
 	got := next.(Model).runs.message
-	if !strings.Contains(got, "offsite: failure.\nStage 1 task 1 · repo: success.") || strings.Contains(got, "secret-passphrase") {
+	want := "Stage 1 task 1 · offsite: failure.\nStage 1 task 1 · repo: success.\n" +
+		"Stage 2 task 1 · offsite: skipped.\nStage 2 task 1 · repo: skipped."
+	if !strings.HasSuffix(got, want) || strings.Count(got, " · ") != 4 ||
+		!strings.HasPrefix(got, "FAILED:") || strings.Contains(got, "secret-passphrase") {
 		t.Fatalf("result = %q", got)
+	}
+}
+
+func TestManualShowsDestinationsOfTaskCancelledBeforeStart(t *testing.T) {
+	r := newManualRunner()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.ctx = lifecycle.WithObserver(ctx, func(event lifecycle.Event) error {
+		if event.Kind == lifecycle.StageStarted {
+			cancel()
+		}
+		return nil
+	})
+	r.run = func(ctx context.Context, manual workflow.Manual) (workflow.Result, error) {
+		runner := manualOperation(func(context.Context, borg.Request) (borg.Result, error) {
+			t.Error("cancelled task started")
+			return borg.Result{Outcome: borg.Failure}, nil
+		})
+		return (workflow.Executor{Runner: runner}).Run(ctx, manual.Plan)
+	}
+	plan := workflow.Plan{Stages: [][]workflow.Task{{{
+		Type: "backup", Destinations: []workflow.BackupDestination{{Repository: "offsite"}, {Repository: "local"}},
+	}}}}
+	cmd := r.start(workflow.Manual{Plan: plan})
+	<-r.done
+	got := cmd().(manualDone).message
+	want := "INTERRUPTED: check history.\nStage 1 task 1 · offsite: skipped.\nStage 1 task 1 · local: skipped."
+	if got != want {
+		t.Fatalf("result = %q, want %q", got, want)
 	}
 }
 

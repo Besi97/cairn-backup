@@ -451,6 +451,12 @@ native placeholders separately, so values such as `{now}` can differ.
 Source arguments and exclusions retain their Borg semantics; the source root
 is not a sandbox.
 
+An inherited `BORG_PASSPHRASE_FD` is a one-shot input. If any destination in a
+multi-repository task would use it, the task fails before starting any
+destination. Set `passphrase_file` on each repository that relies on the
+descriptor. Higher-priority credential inputs still override it, and
+single-repository tasks retain their existing behavior.
+
 Cairn reports each destination by its configured name. An ordinary failure
 fails the task but remaining destinations are attempted when safe. The workflow
 summary still counts the backup as one task. Successful

@@ -56,6 +56,11 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 		defer stop()
 		var mu sync.Mutex
 		targetSummary := ""
+		type destinationKey struct {
+			stage, task int
+			repository  string
+		}
+		destinationOutcomes := make(map[destinationKey]lifecycle.Outcome)
 		send := func(message string) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -85,6 +90,9 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 			send("RUNNING: auto-stop update.")
 		})
 		ctx = lifecycle.WithAdditionalObserver(ctx, func(event lifecycle.Event) error {
+			if event.Kind == lifecycle.DestinationFinished || event.Kind == lifecycle.DestinationSkipped {
+				destinationOutcomes[destinationKey{event.Stage, event.Task, event.Repository}] = event.Outcome
+			}
 			message := progressMessage(event)
 			if message != "" {
 				send(message)
@@ -100,6 +108,8 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 			message = "BUSY: workflow already running; not queued."
 		case outcome.Outcome == borg.Interrupted:
 			message = "INTERRUPTED: check history."
+		case errors.Is(err, workflow.ErrMultiRepositoryPassphraseFD):
+			message = "FAILED: " + workflow.ErrMultiRepositoryPassphraseFD.Error() + "."
 		case outcome.Outcome == borg.Success && (err == nil || errors.As(err, &cleanup)):
 			message = "SUCCESS: see History for details."
 		case outcome.Outcome == borg.Warning:
@@ -116,11 +126,13 @@ func (r *manualRunner) start(manual workflow.Manual) tea.Cmd {
 			message += " " + helperRecoveryNotice
 		}
 		var destinations strings.Builder
-		for i, stage := range outcome.Stages {
+		for i, stage := range manual.Plan.Stages {
 			for j, task := range stage {
 				for _, destination := range task.Destinations {
-					destinations.WriteByte('\n')
-					destinations.WriteString(destinationMessage(i+1, j+1, destination.Repository, string(destination.Outcome)))
+					if status, ok := destinationOutcomes[destinationKey{i + 1, j + 1, destination.Repository}]; ok {
+						destinations.WriteByte('\n')
+						destinations.WriteString(destinationMessage(i+1, j+1, destination.Repository, string(status)))
+					}
 				}
 			}
 		}
