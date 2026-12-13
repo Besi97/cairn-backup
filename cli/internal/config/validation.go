@@ -40,13 +40,18 @@ func validate(path string, doc *yaml.Node, value any) error {
 			reason := "does not match the configuration schema"
 			if _, ok := leaf.ErrorKind.(*kind.Not); ok {
 				reason = "mutually exclusive fields or invalid value"
+				if strings.HasSuffix(leaf.SchemaURL, "/stage/properties/tasks/then") {
+					reason = "docker_stop cannot share a stage with docker_volume_backup"
+				} else if strings.Contains(leaf.SchemaURL, "/workflow/else/") {
+					reason = "docker_restart_stopped requires a docker_stop stage"
+				}
 			}
 			keywords := leaf.ErrorKind.KeywordPath()
 			if len(keywords) > 0 {
 				switch keywords[len(keywords)-1] {
 				case "required":
 					reason = "missing required field(s)"
-					if strings.Contains(leaf.SchemaURL, "/workflow/then/") {
+					if strings.HasSuffix(leaf.SchemaURL, "/workflow/then") {
 						reason = "docker_stop requires docker_restart_stopped in finally"
 					} else if required, ok := leaf.ErrorKind.(*kind.Required); ok {
 						// These names come from our embedded schema, not YAML.
@@ -63,7 +68,11 @@ func validate(path string, doc *yaml.Node, value any) error {
 				case "minItems":
 					reason = "must contain at least one item"
 				case "maxContains":
-					reason = "at most one docker_stop per stage or docker_restart_stopped in finally"
+					if strings.Contains(leaf.SchemaURL, "/workflow/then/") {
+						reason = "finally allows only one docker_restart_stopped"
+					} else {
+						reason = "a stage allows only one docker_stop"
+					}
 				case "contains":
 					if strings.Contains(leaf.SchemaURL, "/workflow/then/") {
 						reason = "docker_stop requires docker_restart_stopped in finally"
@@ -80,13 +89,6 @@ func validate(path string, doc *yaml.Node, value any) error {
 					reason = "missing required alternative fields"
 					if strings.Contains(leaf.SchemaURL, "/pruneTask") {
 						reason = "prune requires at least one effective retention rule"
-					}
-				case "not":
-					reason = "mutually exclusive fields or invalid value"
-					if strings.Contains(leaf.SchemaURL, "/stage/properties/tasks/then/") {
-						reason = "docker_stop cannot share a stage with docker_volume_backup"
-					} else if strings.Contains(leaf.SchemaURL, "/workflow/else/") {
-						reason = "docker_restart_stopped requires a docker_stop stage"
 					}
 				case "pattern":
 					reason = "invalid value format"
