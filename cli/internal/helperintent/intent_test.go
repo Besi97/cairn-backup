@@ -100,31 +100,29 @@ func TestMarkerChecksRemainScoped(t *testing.T) {
 	}
 }
 
-func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
+func TestConcurrentSiblingIntentsSurviveIndependentCleanup(t *testing.T) {
 	state := t.TempDir()
 	s, err := Open(state)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id := strings.Repeat("a", 64)
-	intent, err := s.Begin(id, "nightly", "cairn-test")
-	if err != nil {
+	var sibling, uncertain *Intent
+	var siblingErr, uncertainErr error
+	var group sync.WaitGroup
+	group.Go(func() { sibling, siblingErr = s.Begin(id, "nightly", "cairn-sibling") })
+	group.Go(func() { uncertain, uncertainErr = s.Begin(id, "nightly", "cairn-test") })
+	group.Wait()
+	if err := errors.Join(siblingErr, uncertainErr); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Begin(id, "nightly", "cairn-other"); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("second begin: %v", err)
-	}
-	if err := s.CheckConfig(id); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("agent check: %v", err)
-	}
-	if err := s.CheckConfig(strings.Repeat("b", 64)); err != nil {
-		t.Fatalf("different configuration: %v", err)
-	}
-	other, err := s.Begin(id, "weekly", "cairn-weekly")
-	if err != nil {
+	if err := sibling.Clear(); err != nil {
 		t.Fatal(err)
 	}
-	if err := other.Clear(); err != nil {
+	// An incomplete record must still be found by name after sibling cleanup.
+	markers := filepath.Join(state, "cairn-helper-intents")
+	path := filepath.Join(markers, uncertain.name)
+	if err := os.Truncate(path, 0); err != nil {
 		t.Fatal(err)
 	}
 	s.Close()
@@ -133,29 +131,61 @@ func TestIntentSurvivesReopenAndRequiresConfirmation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if _, err := s.Begin(id, "nightly", "cairn-other"); !errors.Is(err, ErrUncertain) {
-		t.Fatalf("reopened begin: %v", err)
+	if !errors.Is(s.CheckWorkflow(id, "nightly"), ErrUncertain) ||
+		!errors.Is(s.CheckConfig(id), ErrUncertain) {
+		t.Fatal("reopened guards lost the uncertain helper")
 	}
-	// Reopening does not make the original handle usable; clear while its store
-	// is open in production. Simulate manual recovery here.
-	_ = intent
-	files, err := os.ReadDir(filepath.Join(state, "cairn-helper-intents"))
-	if err != nil || len(files) != 1 {
+	files, err := os.ReadDir(markers)
+	if err != nil || len(files) != 1 || files[0].Name() != uncertain.name {
 		t.Fatalf("intent files: %v, %v", files, err)
 	}
-	data, err := os.ReadFile(filepath.Join(state, "cairn-helper-intents", files[0].Name()))
-	if err != nil || string(data) != "cairn-test\n" {
-		t.Fatalf("intent contents: %q, %v", data, err)
-	}
-	if err := os.Remove(filepath.Join(state, "cairn-helper-intents", files[0].Name())); err != nil {
+	// Simulate manual recovery.
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	next, err := s.Begin(id, "nightly", "cairn-next")
+	if err := errors.Join(s.CheckWorkflow(id, "nightly"), s.CheckConfig(id)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyMarkerAndExactMatching(t *testing.T) {
+	state := t.TempDir()
+	s, err := Open(state)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := next.Clear(); err != nil {
+	defer s.Close()
+	id := strings.Repeat("a", 64)
+	key, err := workflowKey(id, "job")
+	if err != nil {
 		t.Fatal(err)
+	}
+	prefix := id + "-" + key
+	dir := filepath.Join(state, "cairn-helper-intents")
+	for _, name := range []string{
+		prefix + ".intent.bak",
+		prefix + "-invalid.intent",
+		prefix + "a.intent",
+		prefix + "-" + strings.Repeat("a", 64) + "-extra.intent",
+		"." + prefix + ".intent",
+		".update-" + strings.Repeat("a", 32),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(s.CheckWorkflow(id, "job"), s.CheckConfig(id)); err != nil {
+		t.Fatalf("unrelated entries matched: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, prefix+".intent"), []byte("legacy-helper\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(s.CheckWorkflow(id, "job"), ErrUncertain) ||
+		!errors.Is(s.CheckConfig(id), ErrUncertain) {
+		t.Fatal("legacy marker did not block workflow and agent checks")
+	}
+	if err := errors.Join(s.CheckWorkflow(id, "other"), s.CheckConfig(strings.Repeat("b", 64))); err != nil {
+		t.Fatalf("legacy marker blocked unrelated work: %v", err)
 	}
 }
 
@@ -167,11 +197,11 @@ func TestInspectInvalidMarkerPreservesCause(t *testing.T) {
 	}
 	defer s.Close()
 	id := strings.Repeat("a", 64)
-	name, err := intentName(id, "job")
+	key, err := workflowKey(id, "job")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("missing", filepath.Join(state, "cairn-helper-intents", name)); err != nil {
+	if err := os.Symlink("missing", filepath.Join(state, "cairn-helper-intents", id+"-"+key+".intent")); err != nil {
 		t.Fatal(err)
 	}
 	err = s.CheckWorkflow(id, "job")

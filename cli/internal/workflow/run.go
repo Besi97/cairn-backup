@@ -105,10 +105,18 @@ func (e Executor) RunLocked(ctx context.Context, identity runlock.Identity, plan
 	defer lock.Close()
 	var intents *helperintent.Store
 	hasDocker := false
-	for _, stage := range plan.Stages {
+	for i, stage := range plan.Stages {
+		dockerTasks, inlineStops := 0, false
 		for _, task := range stage {
-			hasDocker = hasDocker || task.Docker != nil
+			if task.Docker != nil {
+				dockerTasks++
+				inlineStops = inlineStops || task.Docker.AutoStop || len(task.Docker.StopContainers) != 0
+			}
 		}
+		if dockerTasks > 1 && inlineStops {
+			return failed, fmt.Errorf("stage %d: inline Docker stops require a sole Docker backup in the stage", i+1)
+		}
+		hasDocker = hasDocker || dockerTasks > 0
 	}
 	if hasDocker {
 		intents, err = helperintent.OpenDefault()

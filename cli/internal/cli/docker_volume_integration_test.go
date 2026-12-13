@@ -238,6 +238,220 @@ func TestDockerBindBackupRestore(t *testing.T) {
 	testDockerBackupRestore(t, true)
 }
 
+func TestParallelDockerBackups(t *testing.T) {
+	image := os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
+	if image == "" {
+		if os.Getenv("CAIRN_DOCKER_TEST_REQUIRED") == "1" {
+			t.Fatal("CAIRN_DOCKER_TEST_IMAGE must be set in the Docker integration job")
+		}
+		t.Skip("set CAIRN_DOCKER_TEST_IMAGE for the local Docker/Borg integration test")
+	}
+	if host := os.Getenv("DOCKER_HOST"); host != "" && !strings.HasPrefix(host, "unix:///") {
+		t.Fatal("integration test requires a local Unix-socket daemon")
+	}
+	realDocker, err := exec.LookPath("docker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []string{"restore", "cancel-with-removal-failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+			defer cancel()
+			docker := func(args ...string) string {
+				t.Helper()
+				out, err := exec.CommandContext(ctx, realDocker, args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("docker %v: %v\n%s", args, err, out)
+				}
+				return string(out)
+			}
+			write := func(path, data string, mode os.FileMode) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(data), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			base := t.TempDir()
+			t.Setenv("HOME", base)
+			t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "config"))
+			t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+			t.Setenv("XDG_RUNTIME_DIR", "")
+			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+			passphrase := filepath.Join(base, "passphrase")
+			write(passphrase, "test secret\n", 0600)
+
+			suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+			uid := fmt.Sprintf("%d:%d", os.Geteuid(), os.Getegid())
+			runBorg := func(options []string, mount string, args ...string) string {
+				t.Helper()
+				cmd := append([]string{"run"}, options...)
+				cmd = append(cmd, "--user", uid, "--env", "HOME=/tmp", "--env", "USER=cairn-test",
+					"--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image)
+				return docker(append(cmd, args...)...)
+			}
+			type backup struct {
+				key, repo, volume, lock, mount string
+			}
+			backups := make([]backup, 0, 2)
+			yaml := "version: 1\nrepositories:\n"
+			for _, key := range []string{"first", "second"} {
+				b := backup{key: key, repo: filepath.Join(base, key), volume: "cairn-219-volume-" + suffix + "-" + key, lock: "cairn-219-lock-" + suffix + "-" + key}
+				if err := os.Mkdir(b.repo, 0700); err != nil {
+					t.Fatal(err)
+				}
+				mount, err := (dockerhelper.Mount{Source: b.repo, Destination: b.repo}).Argument()
+				if err != nil {
+					t.Fatal(err)
+				}
+				b.mount = mount
+				docker("volume", "create", b.volume)
+				t.Cleanup(func() { exec.Command(realDocker, "volume", "rm", b.volume).Run() })
+				docker("run", "--rm", "--mount", "type=volume,src="+b.volume+",dst=/data", "alpine:3.22",
+					"sh", "-c", `printf '%s' "$1" > /data/payload`, "sh", key)
+				runBorg([]string{"--rm"}, b.mount, "init", "--encryption=repokey", b.repo)
+				runBorg([]string{"-d", "--name", b.lock}, b.mount, "with-lock", b.repo, "sh", "-c",
+					`touch "$1/ready"; while [ ! -e "$1/release" ]; do sleep 0.1; done`, "sh", b.repo)
+				t.Cleanup(func() { exec.Command(realDocker, "rm", "-f", b.lock).Run() })
+				backups = append(backups, b)
+				yaml += fmt.Sprintf("  %s: {location: %q, passphrase_file: %q}\n", key, b.repo, passphrase)
+			}
+			yaml += "workflows:\n  backup:\n    stages:\n      - tasks:\n"
+			for _, b := range backups {
+				yaml += fmt.Sprintf("          - {type: docker_volume_backup, repository: %s, volume: %q, image: %q, archive_name: test, lock_wait: 120}\n", b.key, b.volume, image)
+				for {
+					if _, err := os.Stat(filepath.Join(b.repo, "ready")); err == nil {
+						break
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("Borg did not obtain the lock for %s", b.key)
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+			}
+			path := filepath.Join(base, "config.yaml")
+			write(path, yaml, 0600)
+			markerPaths := func() []string {
+				files, err := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
+			intentFiles := func() map[string]string {
+				files := markerPaths()
+				helpers := make(map[string]string, len(files))
+				for _, file := range files {
+					if raw, err := os.ReadFile(file); err == nil && strings.HasPrefix(string(raw), "cairn-helper-") {
+						helpers[strings.TrimSpace(string(raw))] = file
+					}
+				}
+				return helpers
+			}
+			t.Cleanup(func() {
+				for name := range intentFiles() {
+					exec.Command(realDocker, "rm", "-f", name).Run()
+				}
+			})
+			// Only one named helper's removal is intercepted; all other calls
+			// go to the real daemon. The name is selected once both are live.
+			failRemoval := filepath.Join(base, "fail-removal")
+			write(filepath.Join(base, "docker"), fmt.Sprintf(`#!/bin/sh
+if [ "$3" = rm ] && [ "$5" = "$(cat %q 2>/dev/null)" ]; then
+    exit 1
+fi
+exec %q "$@"
+`, failRemoval, realDocker), 0700)
+			t.Setenv("PATH", base+":"+os.Getenv("PATH"))
+
+			runCtx, stop := context.WithCancelCause(ctx)
+			args := []string{"workflow", "run", "backup", "--config", path}
+			var out, diagnostics bytes.Buffer
+			var code int
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				code = Run(runCtx, args, &out, &diagnostics, "test")
+			}()
+			defer func() { stop(nil); <-done }()
+			var helpers []string
+			for {
+				helpers = helpers[:0]
+				for name := range intentFiles() {
+					helpers = append(helpers, name)
+				}
+				if len(helpers) == 2 {
+					inspect := append([]string{"inspect", "--format", "{{.State.Running}}"}, helpers...)
+					status, err := exec.CommandContext(ctx, realDocker, inspect...).Output()
+					if err == nil && string(status) == "true\ntrue\n" {
+						break
+					}
+				}
+				select {
+				case <-done:
+					t.Fatalf("workflow exited before two helpers were live: code=%d, %s", code, &diagnostics)
+				case <-ctx.Done():
+					t.Fatal("did not observe both Docker helpers running concurrently")
+				case <-time.After(100 * time.Millisecond):
+				}
+			}
+
+			if scenario == "restore" {
+				for _, b := range backups {
+					write(filepath.Join(b.repo, "release"), "", 0600)
+					if got := strings.TrimSpace(docker("wait", b.lock)); got != "0" {
+						t.Fatalf("%s lock holder exited %s", b.key, got)
+					}
+				}
+				<-done
+				if code != 0 {
+					t.Fatalf("parallel workflow exit %d: %s", code, &diagnostics)
+				}
+				for _, b := range backups {
+					got := runBorg([]string{"--rm"}, b.mount, "extract", "--stdout", b.repo+"::test", "payload")
+					if got != b.key {
+						t.Fatalf("%s repository restored %q", b.key, got)
+					}
+				}
+			} else {
+				write(failRemoval, helpers[0], 0600)
+				stop(cancellation.Signal(syscall.SIGINT))
+				<-done
+				if code != 130 || !strings.Contains(diagnostics.String(), "remove Docker helper") {
+					t.Fatalf("cancelled workflow exit %d: %s", code, &diagnostics)
+				}
+				if files := intentFiles(); len(markerPaths()) != 1 || files[helpers[0]] == "" {
+					t.Fatalf("expected only the uncertain helper's marker: %v", files)
+				}
+				docker("inspect", helpers[0])
+				for _, entry := range []struct {
+					args  []string
+					guard string
+				}{{args, "workflow helper safety check"}, {[]string{"agent", "run", "--config", path}, "agent helper safety check"}} {
+					guardCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					out.Reset()
+					diagnostics.Reset()
+					got := Run(guardCtx, entry.args, &out, &diagnostics, "test")
+					cancel()
+					if got == 0 || !strings.Contains(diagnostics.String(), entry.guard) {
+						t.Fatalf("missing %q: code=%d, %s", entry.guard, got, &diagnostics)
+					}
+				}
+				helpers = helpers[1:]
+			}
+			for _, name := range helpers {
+				if got := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")); got != "" {
+					t.Fatalf("helper still exists: %s", got)
+				}
+			}
+			if files := markerPaths(); scenario == "restore" && len(files) != 0 {
+				t.Fatalf("successful workflow retained helper markers: %v", files)
+			}
+		})
+	}
+}
+
 func testDockerBackupRestore(t *testing.T, bind bool) {
 	image := os.Getenv("CAIRN_DOCKER_TEST_IMAGE")
 	if image == "" {

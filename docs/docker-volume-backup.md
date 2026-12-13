@@ -46,8 +46,11 @@ release, never `latest`. Development or unversioned builds must set `image`
 explicitly. Set `image` to override the default with a trusted compatible
 Cairn image, including a digest-pinned image; it must support the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
-`lock_wait` and `exclude` have the same meaning as for a normal backup. The
-same stage may contain at most one Docker volume task; use separate stages.
+`lock_wait` and `exclude` have the same meaning as for a normal backup. Multiple
+Docker backups can run in one stage; each uses one source and one repository.
+If a Docker backup enables `auto_stop` or lists any `stop_containers`, it must
+be the sole Docker backup in its stage so restarts cannot overlap another Docker
+backup in that stage. Borg still handles repository and cache lock contention.
 The source root is archived as `.`; no other workflow tasks are sent to the helper.
 The source is mounted read-only, without a staging copy. Optionally,
 `stop_containers` names an explicit list of up to 16 containers to stop before backup.
@@ -150,9 +153,11 @@ intent remains or cannot be inspected. Stop the affected agent and ensure no
 other Cairn process is running the workflow. Use the same state environment as
 the affected run: the state directory is `XDG_STATE_HOME` if absolute, otherwise
 `$HOME/.local/state` (with an absolute `HOME`). Inspect its
-`cairn-helper-intents/` directory. Legacy markers contain the generated helper
-name. For configured stop targets, a version 1 JSON marker also records the
-helper name and lifecycle and the resolved container IDs and states. An
+`cairn-helper-intents/` directory. Each helper has its own marker and clears it
+independently after Docker confirms removal. Older per-workflow markers are
+also recognized. Plain-text markers contain the generated helper name.
+For configured stop targets, a version 1 JSON marker records the helper name
+and lifecycle and the resolved container IDs and states. An
 inaccessible, empty or incomplete marker may not identify all affected
 containers. Never treat a partial name or ID as an identity.
 

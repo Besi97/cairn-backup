@@ -60,6 +60,8 @@ func validate(path string, doc *yaml.Node, value any) error {
 					reason = "must not be empty"
 				case "minItems":
 					reason = "must contain at least one item"
+				case "maxContains":
+					reason = "inline Docker stops require a sole Docker backup in the stage"
 				case "minimum":
 					reason = "must be nonnegative"
 				case "oneOf":

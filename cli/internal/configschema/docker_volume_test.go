@@ -2,6 +2,7 @@ package configschema
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -84,6 +85,47 @@ func TestDockerVolumeAutoStopSchemaAndRuntime(t *testing.T) {
 				if strings.Contains(tc.task, "bind_source:") && (task.BindSource != "/srv/data" || task.Volume != "") {
 					t.Fatalf("runtime bind selector lost: %+v", task)
 				}
+			}
+		})
+	}
+}
+
+func TestParallelDockerBackupsSchemaAndRuntime(t *testing.T) {
+	schema := loadSchema(t)
+	const volume = `{type: docker_volume_backup, repository: local, volume: data, archive_name: volume}`
+	const bind = `{type: docker_volume_backup, repository: local, bind_source: /srv/data, archive_name: bind%s}`
+	for _, tc := range []struct {
+		name, stops, sibling string
+		stopsFirst, valid    bool
+	}{
+		{"backup only", "", volume, false, true},
+		{"disabled stops", ", auto_stop: false, stop_containers: []", volume, false, true},
+		{"auto stop first", ", auto_stop: true", volume, true, false},
+		{"explicit stop last", ", stop_containers: [app]", volume, false, false},
+		{"sole Docker backup alongside an ordinary backup", ", auto_stop: true", `{type: backup, repository: local, sources: [.], archive_name: normal}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := baseDocument(t)
+			first, second := tc.sibling, fmt.Sprintf(bind, tc.stops)
+			if tc.stopsFirst {
+				first, second = second, first
+			}
+			stage(doc)["tasks"] = []any{yamlValue(t, first), yamlValue(t, second)}
+			if err := schema.Validate(doc); (err == nil) != tc.valid {
+				t.Fatalf("published schema error = %v, want valid %v", err, tc.valid)
+			}
+			data, err := json.Marshal(doc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "config.json")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err = config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
+			if (err == nil) != tc.valid || err != nil && !strings.Contains(err.Error(), "inline Docker stops") {
+				t.Fatalf("runtime error = %v, want valid %v", err, tc.valid)
 			}
 		})
 	}

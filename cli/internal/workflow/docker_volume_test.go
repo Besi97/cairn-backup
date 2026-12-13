@@ -313,24 +313,24 @@ workflows:
 	}
 }
 
-func TestRejectConcurrentDockerTasks(t *testing.T) {
+func TestLockedWorkflowRejectsParallelDockerTasksWithStops(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	text := `version: 1
-repositories:
-  local: {location: ./repo}
-workflows:
-  job:
-    stages:
-      - tasks:
-          - {type: docker_volume_backup, repository: local, volume: a, image: cairn:test, archive_name: one}
-          - {type: docker_volume_backup, repository: local, volume: b, image: cairn:test, archive_name: two}
-`
-	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("XDG_STATE_HOME", dir)
+	path := filepath.Join(dir, "config")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	_, err := config.Load(config.Options{Path: path, Explicit: true, Directory: dir, Home: dir})
-	if err == nil || !strings.Contains(err.Error(), "only one Docker volume backup") {
-		t.Fatalf("concurrent helpers: %v", err)
+	identity, err := runlock.Config(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := Plan{Name: "job", Stages: [][]Task{{
+		{Docker: &dockerhelper.Spec{Volume: "one"}},
+		{Docker: &dockerhelper.Spec{Volume: "two", AutoStop: true}},
+	}}}
+	result, err := (Executor{}).RunLocked(t.Context(), identity, plan)
+	if err == nil || !strings.Contains(err.Error(), "inline Docker stops") || len(result.Stages) != 0 {
+		t.Fatalf("parallel helpers with stops: %+v, %v", result, err)
 	}
 }

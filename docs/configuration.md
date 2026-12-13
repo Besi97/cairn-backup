@@ -151,6 +151,10 @@ have no ordering guarantee, even when they reference the same repository.
 Borg remains responsible for repository/cache locking: parallel tasks may contend
 or time out; Cairn does not serialize them implicitly.
 
+Multiple `docker_volume_backup` tasks can share a stage. Each backs up one
+source to one repository. A Docker backup using `auto_stop: true` or a nonempty
+`stop_containers` list must be the only Docker backup in its stage.
+
 The manual command contract is:
 
 ```sh
