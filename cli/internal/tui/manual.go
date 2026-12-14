@@ -143,7 +143,7 @@ func autoStopMessage(event dockerhelper.AutoStopEvent) string {
 	return label + " for " + config.DisplayText(event.Volume) + ": " + strings.Join(names, ", ")
 }
 
-const helperRecoveryNotice = "Docker helper intent state is uncertain. Stop the affected agent; ensure no other Cairn process runs this workflow. The cairn-helper-intents directory is under absolute XDG_STATE_HOME, otherwise $HOME/.local/state with absolute HOME. Do not remove an intent until the helper is absent and target containers are safely recovered. An incomplete marker may not identify all containers. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
+const helperRecoveryNotice = "Docker work may require manual recovery. Stop the affected agent and prevent other runs. Check cairn-helper-intents under absolute XDG_STATE_HOME, or $HOME/.local/state with absolute HOME. An incomplete marker may not identify all containers. See docs/docker-volume-backup.md#recovery-after-uncertain-cleanup."
 
 func waitManual(result <-chan manualDone, progress <-chan manualProgress) tea.Cmd {
 	return func() tea.Msg {
@@ -175,23 +175,35 @@ func progressMessage(event lifecycle.Event) string {
 	case lifecycle.StageFinished, lifecycle.StageSkipped:
 		return fmt.Sprintf("RUNNING: stage %d %s.", event.Stage, config.DisplayText(string(event.Outcome)))
 	case lifecycle.TaskStarted:
-		if event.Operation == "docker_volume_backup" {
+		switch event.Operation {
+		case "docker_volume_backup":
 			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup started (includes helper cleanup).", event.Stage, event.Task)
+		case "docker_stop":
+			return fmt.Sprintf("RUNNING: stage %d task %d stopping Docker containers.", event.Stage, event.Task)
 		}
 		return fmt.Sprintf("RUNNING: stage %d task %d started.", event.Stage, event.Task)
 	case lifecycle.TaskFinished, lifecycle.TaskSkipped:
-		if event.Operation == "docker_volume_backup" {
+		switch event.Operation {
+		case "docker_volume_backup":
 			return fmt.Sprintf("RUNNING: stage %d task %d Docker volume backup %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
+		case "docker_stop":
+			return fmt.Sprintf("RUNNING: stage %d task %d Docker stop %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 		}
 		return fmt.Sprintf("RUNNING: stage %d task %d %s.", event.Stage, event.Task, config.DisplayText(string(event.Outcome)))
 	case lifecycle.TaskCleanupFailed:
 		return fmt.Sprintf("RUNNING: stage %d task %d Docker cleanup failed; manual recovery may be required.", event.Stage, event.Task)
 	case lifecycle.CleanupStarted:
+		if event.Operation == "docker_restart_stopped" {
+			return "RUNNING: restarting containers stopped by this run."
+		}
 		if event.CleanupPhase == "finally" {
 			return fmt.Sprintf("RUNNING: finally task %d started.", event.Task)
 		}
 		return fmt.Sprintf("RUNNING: cleanup task %d started.", event.Task)
 	case lifecycle.CleanupFinished, lifecycle.CleanupSkipped:
+		if event.Operation == "docker_restart_stopped" {
+			return fmt.Sprintf("RUNNING: restart of stopped containers %s.", config.DisplayText(string(event.Outcome)))
+		}
 		if event.CleanupPhase == "finally" {
 			return fmt.Sprintf("RUNNING: finally task %d %s.", event.Task, config.DisplayText(string(event.Outcome)))
 		}
@@ -236,23 +248,23 @@ func (m Model) confirmation() string {
 					j+1, config.DisplayText(task.Repository), label, config.DisplayText(task.Docker.Source()),
 					config.DisplayText(task.Docker.Image), config.DisplayText(task.Scope)),
 					"Helper cleanup is part of this task, before later stages and workflow cleanup. Removal may fail or require manual recovery.")
-				if len(task.Docker.StopContainers) > 0 {
+			} else if task.DockerStop != nil {
+				rows = append(rows, fmt.Sprintf("  %d. docker_stop (trusted local Docker)", j+1))
+				if len(task.DockerStop.Containers) > 0 {
 					var targets []string
-					for _, target := range task.Docker.StopContainers {
+					for _, target := range task.DockerStop.Containers {
 						targets = append(targets, config.DisplayText(target))
 					}
-					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+". Successful stop requests are followed by restart attempts during task cleanup; recovery may be required.")
+					rows = append(rows, "Stop targets: "+strings.Join(targets, ", ")+".")
 				}
-				if task.Docker.AutoStop {
+				if source := task.DockerStop.Source(); source != "" {
 					text := "Discovering current matches..."
-					if p, ok := m.volumePreview[task.Docker.Source()]; ok {
+					if p, ok := m.volumePreview[source]; ok {
 						text = previewTargets(p)
 					}
-					rows = append(rows, "Auto-stop preview (point-in-time): "+text+"\nCandidates are discovered again during execution. Containers observed paused at discovery or recheck are skipped. Successful stop requests are followed by restart attempts during task cleanup.")
+					rows = append(rows, "Auto-stop preview (point-in-time) for "+config.DisplayText(source)+": "+text+"\nCandidates are discovered again during execution. Containers observed paused at discovery or recheck are skipped.")
 				}
-				if task.Docker.AutoStop || len(task.Docker.StopContainers) > 0 {
-					rows = append(rows, "Coordinate stack changes during backup. Docker may report success after an external stop, causing Cairn to attempt a restart; Docker stop may resume a container paused after the check.")
-				}
+				rows = append(rows, "Coordinate stack changes during backup. Docker may report success after an external stop, causing Cairn to attempt a restart; Docker stop may resume a container paused after the check.")
 			} else {
 				rows = append(rows, fmt.Sprintf("  %d. %s → %s", j+1, config.DisplayText(task.Type), config.DisplayText(task.Repository)))
 			}
@@ -268,6 +280,10 @@ func (m Model) confirmation() string {
 	if len(plan.Finally) > 0 {
 		rows = append(rows, heading("Finally cleanup"), "Runs sequentially after the workflow and on failure cleanup.")
 		for i, task := range plan.Finally {
+			if task.Type == "docker_restart_stopped" {
+				rows = append(rows, fmt.Sprintf("%d. %s: %s", i+1, task.Type, task.Scope))
+				continue
+			}
 			rows = append(rows, fmt.Sprintf("%d. %s (trusted; timeout %s)", i+1, config.DisplayText(task.Type), task.Command.Timeout),
 				m.configuredFields("workflows", plan.Name, "finally", strconv.Itoa(i)))
 		}

@@ -140,7 +140,7 @@ func TestScheduledFinallyFailurePreservesOutcomeAndHistory(t *testing.T) {
 	}
 }
 
-func TestScheduledDockerTaskCleanupFailureIsReported(t *testing.T) {
+func TestScheduledDockerRestartFailureIsReported(t *testing.T) {
 	base := t.TempDir()
 	t.Setenv("HOME", base)
 	t.Setenv("XDG_STATE_HOME", filepath.Join(base, "state"))
@@ -152,7 +152,7 @@ func TestScheduledDockerTaskCleanupFailureIsReported(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	script := fmt.Sprintf(`#!/bin/sh
 case "$3" in
- inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
+ inspect) if [ "$4" = --type ]; then echo '%s true false'; else echo 'exited 0'; fi ;;
  start) if [ "$4" = '%s' ]; then exit 1; fi; cat >/dev/null ;;
 esac
 exit 0
@@ -162,8 +162,10 @@ exit 0
 	}
 	a, clock := newTestAgent(t, `  nightly:
     cron: "* * * * *"
+    finally: [{type: docker_restart_stopped}]
     stages:
-      - tasks: [{type: docker_volume_backup, repository: local, volume: data, image: "cairn:test", archive_name: test, stop_containers: [app]}]
+      - tasks: [{type: docker_stop, containers: [app]}]
+      - tasks: [{type: docker_volume_backup, repository: local, volume: data, image: "cairn:test", archive_name: test}]
       - tasks: [{type: command, program: /bin/true}]
 `, instant("2026-01-01T00:00:00Z"))
 	if err := os.Mkdir(filepath.Join(a.selected.Directory, "repo"), 0700); err != nil {
@@ -188,13 +190,13 @@ exit 0
 	}()
 	output.await(t, "agent: started")
 	clock.set(instant("2026-01-01T00:01:00Z"))
-	output.await(t, `workflow "nightly" failed`)
+	output.await(t, `workflow "nightly" completed;`)
 	if !strings.Contains(output.text(), "restart container") {
 		t.Fatalf("missing cleanup diagnostics: %s", output.text())
 	}
 	runs, err := store.List()
-	if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Failure ||
-		runs[0].TaskCleanupFailures != 1 || runs[0].Tasks.Success != 1 || runs[0].Tasks.Skipped != 1 {
+	if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Success ||
+		runs[0].Cleanup.Failure != 1 || runs[0].TaskCleanupFailures != 0 || runs[0].Tasks.Success != 3 || runs[0].Partial {
 		t.Fatalf("history: %+v %v", runs, err)
 	}
 }

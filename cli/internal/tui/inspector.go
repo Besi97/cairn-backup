@@ -119,9 +119,11 @@ func (m Model) taskDetail() string {
 	}
 	if t.Type == "docker_volume_backup" {
 		detail += "\n\n" + section("Docker helper", "Backs up the live source, not a snapshot. Helper cleanup is part of the task; removal may fail or require manual recovery.")
-		if len(t.StopContainers) > 0 || t.AutoStop {
-			detail += "\n\n" + section("Container cleanup", "Successful stop requests are followed by restart attempts during task cleanup; recovery may be required. Coordinate external state changes: checks and Docker stops are not atomic.")
-		}
+	}
+	if t.Type == "docker_stop" {
+		detail += "\n\n" + section("Container cleanup", "Finally attempts to restart containers this run stopped only after this workflow's helpers are confirmed gone. Coordinate external state changes: checks and Docker stops are not atomic.")
+	}
+	if hasDockerSource(t.Task) {
 		source, label := t.Volume, "Volume consumers"
 		if t.BindSource != "" {
 			source, label = t.BindSource, "Bind source consumers"
@@ -129,6 +131,10 @@ func (m Model) taskDetail() string {
 		detail += "\n\n" + section(label, m.volumeDetails(source))
 	}
 	return detail
+}
+
+func hasDockerSource(t config.Task) bool {
+	return (t.Type == "docker_volume_backup" || t.Type == "docker_stop") && (t.Volume != "" || t.BindSource != "")
 }
 
 func (m Model) repositoryInfo(name string) string {
@@ -222,7 +228,7 @@ func (m *Model) refresh() {
 		m.title, m.subtitle = "Keyboard help", "Browse, inspect, and start configured workflows"
 		content = section("Navigation", "Tab / Shift+Tab    next / previous tab\n← → / h l          previous / next tab\n↑ ↓ / k j          select an item or scroll\nEnter              open selection\nEsc                back\n?                  toggle help\nq / Ctrl+C         exit") +
 			"\n\n" + section("Inspector", "Wide terminals show a list beside its details.\nPage Up/Down (b/f) scrolls the detail pane.\nEnter opens the next level; Esc returns.\nNarrow terminals show one level at a time.") +
-			"\n\n" + section("Workflow runs", "In Workflows, s reviews the selected workflow; y confirms.\nOn a Docker volume task, v discovers volume consumers.\nEsc leaves progress running; p returns to progress.\nEsc cancels confirmation. q / Ctrl+C cancels an active run and waits.\nOnly one TUI run at a time; busy workflows are not queued.\nBorg output is not shown; use the CLI for diagnostics.") +
+			"\n\n" + section("Workflow runs", "In Workflows, s reviews the selected workflow; y confirms.\nOn a Docker backup or mount-based stop task, v discovers volume or bind-source consumers.\nEsc leaves progress running; p returns to progress.\nEsc cancels confirmation. q / Ctrl+C cancels an active run and waits.\nOnly one TUI run at a time; busy workflows are not queued.\nBorg output is not shown; use the CLI for diagnostics.") +
 			"\n\n" + section("Configuration", "y opens workflow, repository, or full configuration YAML.\nr reloads the selected file into this TUI only.\nA failed reload keeps the previous snapshot.\nNo automatic rereads. No live agent controls.") +
 			"\n\n" + section("Archives", "/ edits a literal, case-sensitive file path search.\nEnter scans the whole archive, not just retained rows.\nEsc cancels a scan when leaving its list.\nBrowsing may open credentials and contact repositories.\nListings retain at most 1,000 rows / 8 MiB.\nLossy display paths are never exact restore selectors.") +
 			"\n\n" + section("History", "g rereads local history; TUI-started runs refresh it on completion.\nOnly run summaries and task totals are retained.\nIncomplete does not mean active.\nOwner and lock evidence is momentary, not live agent state.\nConfiguration identities do not reveal content differences.") +

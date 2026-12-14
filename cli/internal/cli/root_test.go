@@ -15,6 +15,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 	"github.com/Besi97/cairn-backup/cli/internal/history"
 	"github.com/Besi97/cairn-backup/cli/internal/lifecycle"
+	"github.com/Besi97/cairn-backup/cli/internal/workflow"
 )
 
 type failMatchingWriter struct {
@@ -243,5 +244,17 @@ func TestInterruptionReportsJoinedHelperRecovery(t *testing.T) {
 			(recovery == nil && strings.Contains(output, "Error:")) {
 			t.Fatalf("recovery=%v exit=%d stderr=%q", recovery, code, output)
 		}
+	}
+}
+
+func TestInterruptionWithCleanupRedactsHelperInspectionError(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cancellation.Signal(syscall.SIGINT))
+	private := errors.New("/private/state/path")
+	err := &workflow.CleanupError{Err: &helperintent.InspectError{Err: private}}
+	var stderr bytes.Buffer
+	if code := reportInterruption(ctx, &stderr, err); code != 130 ||
+		strings.Contains(stderr.String(), private.Error()) || strings.Count(stderr.String(), "cairn-helper-intents") != 1 {
+		t.Fatalf("exit=%d stderr=%q", code, &stderr)
 	}
 }

@@ -106,8 +106,8 @@
         "finally": {
           "type": "array",
           "minItems": 1,
-          "description": "Trusted cleanup commands run sequentially after the workflow and on_failure cleanup.",
-          "items": { "oneOf": [{ "$ref": "#/$defs/commandTask" }, { "$ref": "#/$defs/shellTask" }] }
+          "description": "Trusted cleanup tasks run sequentially after the workflow and on_failure cleanup.",
+          "items": { "oneOf": [{ "$ref": "#/$defs/commandTask" }, { "$ref": "#/$defs/shellTask" }, { "$ref": "#/$defs/dockerRestartStoppedTask" }] }
         },
         "stages": {
           "type": "array",
@@ -115,6 +115,18 @@
           "description": "Run in order; advance only if all tasks in the previous stage succeeded without warnings.",
           "items": { "$ref": "#/$defs/stage" }
         }
+      },
+      "if": {
+        "properties": {
+          "stages": { "contains": { "properties": { "tasks": { "contains": { "$ref": "#/$defs/isDockerStop" } } } } }
+        }
+      },
+      "then": {
+        "required": ["finally"],
+        "properties": { "finally": { "contains": { "$ref": "#/$defs/dockerRestartStoppedTask" }, "maxContains": 1 } }
+      },
+      "else": {
+        "properties": { "finally": { "not": { "contains": { "$ref": "#/$defs/dockerRestartStoppedTask" } } } }
       }
     },
     "stage": {
@@ -125,21 +137,14 @@
         "tasks": {
           "type": "array",
           "minItems": 1,
-          "description": "Run concurrently. Let siblings finish after a warning or failure, then stop the workflow. Inline Docker stops require a sole Docker backup in the stage.",
+          "description": "Run concurrently. A stage can contain at most one docker_stop, and cannot pair it with docker_volume_backup.",
           "items": { "$ref": "#/$defs/task" },
-          "if": {
-            "contains": {
-              "required": ["type"],
-              "properties": { "type": { "const": "docker_volume_backup" } },
-              "anyOf": [
-                { "required": ["auto_stop"], "properties": { "auto_stop": { "const": true } } },
-                { "required": ["stop_containers"], "properties": { "stop_containers": { "type": "array", "minItems": 1 } } }
-              ]
-            }
-          },
+          "contains": { "$ref": "#/$defs/isDockerStop" },
+          "minContains": 0,
+          "maxContains": 1,
+          "if": { "contains": { "$ref": "#/$defs/isDockerStop" } },
           "then": {
-            "contains": { "required": ["type"], "properties": { "type": { "const": "docker_volume_backup" } } },
-            "maxContains": 1
+            "not": { "contains": { "required": ["type"], "properties": { "type": { "const": "docker_volume_backup" } } } }
           }
         }
       }
@@ -148,6 +153,7 @@
       "oneOf": [
         { "$ref": "#/$defs/backupTask" },
         { "$ref": "#/$defs/dockerVolumeBackupTask" },
+        { "$ref": "#/$defs/dockerStopTask" },
         { "$ref": "#/$defs/pruneTask" },
         { "$ref": "#/$defs/compactTask" },
         { "$ref": "#/$defs/checkTask" },
@@ -236,6 +242,31 @@
       ],
       "additionalProperties": false
     },
+    "isDockerStop": {
+      "type": "object",
+      "required": ["type"],
+      "properties": { "type": { "const": "docker_stop" } }
+    },
+    "dockerStopTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "docker_stop" },
+        "containers": { "type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": true, "items": { "$ref": "#/$defs/dockerName" } },
+        "volume": { "$ref": "#/$defs/dockerName" },
+        "bind_source": { "$ref": "#/$defs/dockerBindSource" }
+      },
+      "oneOf": [{ "required": ["containers"] }, { "required": ["volume"] }, { "required": ["bind_source"] }]
+    },
+    "dockerRestartStoppedTask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": { "type": { "const": "docker_restart_stopped" } }
+    },
+    "dockerName": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
+    "dockerBindSource": { "type": "string", "pattern": "^/[^,\u0000\\r\\n]*$" },
     "dockerVolumeBackupTask": {
       "type": "object",
       "additionalProperties": false,
@@ -243,10 +274,8 @@
       "properties": {
         "type": { "const": "docker_volume_backup" },
         "repository": { "$ref": "#/$defs/nonemptyString" },
-        "volume": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" },
-        "bind_source": { "type": "string", "pattern": "^/[^,\u0000\\r\\n]*$", "description": "Existing absolute directory on the trusted shared Docker host filesystem. Requires Docker CLI/Engine 25+, API 1.44+, Linux daemon kernel 5.12+ and strict recursive read-only support. Symlink path components are rejected; contents use normal Borg symlink semantics." },
-        "stop_containers": { "type": "array", "maxItems": 16, "uniqueItems": true, "items": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]*$" }, "description": "Explicit containers to stop; attempt restart after a successful stop request. Coordinate external state changes: checks and stops are not atomic." },
-        "auto_stop": { "type": "boolean", "description": "Stop running consumers discovered at execution time; skip those observed paused. Coordinate external state changes: checks and stops are not atomic." },
+        "volume": { "$ref": "#/$defs/dockerName" },
+        "bind_source": { "$ref": "#/$defs/dockerBindSource", "description": "Existing absolute directory on the trusted shared Docker host filesystem. Requires Docker CLI/Engine 25+, API 1.44+, Linux daemon kernel 5.12+ and strict recursive read-only support. Symlink path components are rejected; contents use normal Borg symlink semantics." },
         "image": { "$ref": "#/$defs/nonemptyString", "description": "Trusted compatible Cairn helper image. Defaults to the official image tagged with the running release version; set explicitly for development builds or a custom image or digest." },
         "archive_prefix": { "$ref": "#/$defs/nonemptyString" },
         "archive_name": { "$ref": "#/$defs/nonemptyString" },
@@ -254,8 +283,7 @@
         "lock_wait": { "$ref": "#/$defs/lockWait" }
       },
       "oneOf": [{ "required": ["archive_prefix"] }, { "required": ["archive_name"] }],
-      "allOf": [{ "oneOf": [{ "required": ["volume"] }, { "required": ["bind_source"] }] }],
-      "not": { "required": ["stop_containers", "auto_stop"], "properties": { "auto_stop": { "const": true } } }
+      "allOf": [{ "oneOf": [{ "required": ["volume"] }, { "required": ["bind_source"] }] }]
     },
     "backupTask": {
       "title": "Backup task",

@@ -40,13 +40,20 @@ func validate(path string, doc *yaml.Node, value any) error {
 			reason := "does not match the configuration schema"
 			if _, ok := leaf.ErrorKind.(*kind.Not); ok {
 				reason = "mutually exclusive fields or invalid value"
+				if strings.HasSuffix(leaf.SchemaURL, "/stage/properties/tasks/then") {
+					reason = "docker_stop cannot share a stage with docker_volume_backup"
+				} else if strings.Contains(leaf.SchemaURL, "/workflow/else/") {
+					reason = "docker_restart_stopped requires a docker_stop stage"
+				}
 			}
 			keywords := leaf.ErrorKind.KeywordPath()
 			if len(keywords) > 0 {
 				switch keywords[len(keywords)-1] {
 				case "required":
 					reason = "missing required field(s)"
-					if required, ok := leaf.ErrorKind.(*kind.Required); ok {
+					if strings.HasSuffix(leaf.SchemaURL, "/workflow/then") {
+						reason = "docker_stop requires docker_restart_stopped in finally"
+					} else if required, ok := leaf.ErrorKind.(*kind.Required); ok {
 						// These names come from our embedded schema, not YAML.
 						reason += ": " + strings.Join(required.Missing, ", ")
 					}
@@ -61,7 +68,15 @@ func validate(path string, doc *yaml.Node, value any) error {
 				case "minItems":
 					reason = "must contain at least one item"
 				case "maxContains":
-					reason = "inline Docker stops require a sole Docker backup in the stage"
+					if strings.Contains(leaf.SchemaURL, "/workflow/then/") {
+						reason = "finally allows only one docker_restart_stopped"
+					} else {
+						reason = "a stage allows only one docker_stop"
+					}
+				case "contains":
+					if strings.Contains(leaf.SchemaURL, "/workflow/then/") {
+						reason = "docker_stop requires docker_restart_stopped in finally"
+					}
 				case "minimum":
 					reason = "must be nonnegative"
 				case "oneOf":
@@ -75,8 +90,6 @@ func validate(path string, doc *yaml.Node, value any) error {
 					if strings.Contains(leaf.SchemaURL, "/pruneTask") {
 						reason = "prune requires at least one effective retention rule"
 					}
-				case "not":
-					reason = "mutually exclusive fields or invalid value"
 				case "pattern":
 					reason = "invalid value format"
 				}
@@ -100,6 +113,10 @@ func usefulError(err *jsonschema.ValidationError, doc *yaml.Node) *jsonschema.Va
 		if strings.Contains(err.SchemaURL, "/backupTask") {
 			return err
 		}
+	case *kind.Contains:
+		if strings.Contains(err.SchemaURL, "/workflow/then/") {
+			return err
+		}
 	}
 	for _, cause := range err.Causes {
 		skip := false
@@ -107,7 +124,7 @@ func usefulError(err *jsonschema.ValidationError, doc *yaml.Node) *jsonschema.Va
 		if reference, ok := cause.ErrorKind.(*kind.Reference); ok {
 			location = reference.URL
 		}
-		for _, entry := range []struct{ schema, task string }{{"backup", "backup"}, {"dockerVolumeBackup", "docker_volume_backup"}, {"prune", "prune"}, {"compact", "compact"}, {"check", "check"}, {"recoveryCheck", "recovery_check"}, {"command", "command"}, {"dockerExec", "docker_exec"}, {"shell", "shell"}} {
+		for _, entry := range []struct{ schema, task string }{{"backup", "backup"}, {"dockerVolumeBackup", "docker_volume_backup"}, {"dockerStop", "docker_stop"}, {"prune", "prune"}, {"compact", "compact"}, {"check", "check"}, {"recoveryCheck", "recovery_check"}, {"command", "command"}, {"dockerExec", "docker_exec"}, {"shell", "shell"}} {
 			if strings.Contains(location, "/"+entry.schema+"Task") {
 				fields := cause.InstanceLocation
 				if len(fields) >= 6 && fields[0] == "workflows" && fields[2] == "stages" && fields[4] == "tasks" {

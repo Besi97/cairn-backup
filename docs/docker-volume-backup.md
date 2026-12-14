@@ -25,12 +25,16 @@ workflows:
     cron: "0 3 * * *"
     stages:
       - tasks:
+          - type: docker_stop
+            containers: ["application", "worker"]
+      - tasks:
           - type: docker_volume_backup
             repository: backup
             volume: application-data
             archive_prefix: application
             exclude: ["*.tmp"]
-            stop_containers: ["application", "worker"]
+    finally:
+      - type: docker_restart_stopped
 ```
 
 Use an existing named volume, or replace `volume` with
@@ -48,33 +52,40 @@ Cairn image, including a digest-pinned image; it must support the same helper
 protocol. Exactly one of `archive_prefix` and `archive_name` is required.
 `lock_wait` and `exclude` have the same meaning as for a normal backup. Multiple
 Docker backups can run in one stage; each uses one source and one repository.
-If a Docker backup enables `auto_stop` or lists any `stop_containers`, it must
-be the sole Docker backup in its stage so restarts cannot overlap another Docker
-backup in that stage. Borg still handles repository and cache lock contention.
+Borg still handles repository and cache lock contention.
 The source root is archived as `.`; no other workflow tasks are sent to the helper.
-The source is mounted read-only, without a staging copy. Optionally,
-`stop_containers` names an explicit list of up to 16 containers to stop before backup.
-Alternatively set `auto_stop: true` instead of `stop_containers` to discover
-running, unpaused consumers of the selected source at execution time, including
-read-only mounts. Consumers observed paused during discovery or the final
-recheck are reported and skipped; the backup continues. The default is not to
-stop any containers.
+The source is mounted read-only, without a staging copy.
 
 Bind backups require Docker CLI and Engine 25+, API 1.44+, and a Linux daemon
-kernel 5.12+. Cairn checks the selected daemon before discovery or stops and
+kernel 5.12+. The backup task checks the selected daemon before creating a helper and
 rejects unsupported or unverifiable versions (including an older
 `DOCKER_API_VERSION` override). Read-only bind mounts in these helpers use
 `bind-recursive=readonly,bind-propagation=rprivate`: existing submounts are
 included read-only, never silently writable or omitted. Docker/runtime rejection
 fails the task with normal cleanup; version checks cannot prove runtime support.
-Named-volume tasks retain their existing compatibility and mount behavior.
-Names are resolved once to Docker IDs. Cairn skips containers observed stopped
-and attempts to restart only those whose stop request succeeded. Restart
-and helper removal are task cleanup, even after failure or cancellation; a
-failed stop skips the backup and attempts to restart earlier successful stops.
-Each restart attempt has its own 10-second deadline. Cleanup errors are
-reported separately from the backup task outcome and fail the workflow. A failure or
-ambiguous result may require manual recovery below.
+## Stop and restart containers
+
+Use `docker_stop` in an earlier stage to stop containers before backup. Select
+either a list of up to 16 `containers` (names or IDs), a `volume`, or a
+`bind_source`. Mount discovery runs when the stop task executes and includes
+both read-only and read-write consumers. Cairn skips containers observed
+paused or stopped. Use at most one stop task per stage and keep it in a
+different stage from Docker backups. Multiple stop stages share one ledger
+and deduplicate by Docker ID.
+
+Workflows with stops require exactly one `docker_restart_stopped` in `finally`.
+It takes no arguments. After ordinary stages and `on_failure` cleanup, it
+restarts only containers this run confirmed it stopped, provided this workflow's
+helpers are confirmed gone. After a partial stop failure or graceful cancellation it
+can still restart confirmed targets; unconfirmed actions require manual
+recovery. Restart attempts have a 10-second deadline each, with a 30-second
+budget for the restart task. Cleanup failures are reported separately from
+the workflow's main outcome.
+
+Schedule workflows that share an application, volume, or bind source so they
+do not overlap when coordinating stops. Different workflows can run at the
+same time, and restart does not check for live or uncertain helpers from other
+workflows.
 
 **This is not a snapshot:** other containers, host processes, or external
 actors can still start or restart containers, write to the volume, or change
@@ -94,25 +105,17 @@ Bind discovery includes mounts of the directory, its parents and its children
 source paths must be accessible through the same shared filesystem and have no
 symlink components; an overlapping alias is rejected rather than silently followed.
 Unrelated inaccessible paths do not fail discovery.
-In the TUI, select the volume task and press `v` to discover consumers in its
+In the TUI, select a Docker backup or mount-based stop task and press `v` to discover consumers in its
 inspector. Discovery requires Docker access through a local Unix socket.
 Results are a momentary view, not a lock or consistency guarantee; containers
 and mounts may change immediately afterward. Discovery neither stops containers
 nor prevents backing up a shared volume. A failure does not establish that the
 volume has no consumers.
 
-The TUI task inspector shows configured settings. The start confirmation shows
-the volume, repository, prepared image and archive. Progress identifies the
-volume task; helper cleanup is part of that task, not a separate `finally`
-task or progress event.
-Removal can fail or be uncertain; use the CLI for diagnostics and recovery.
-When Cairn detects a potentially retained helper intent, the TUI completion
-message points to the recovery steps below, including after cancellation.
-The confirmation waits for point-in-time auto-stop matches or a discovery error.
-The run distinguishes discovered candidates, skipped paused consumers and
-successful stop requests. A successful request does not prove another actor
-didn't change the container immediately beforehand. Neither discovery prevents
-subsequent external changes.
+The TUI confirmation shows backup sources and stop selectors, and waits for
+point-in-time discovery previews or errors. Progress distinguishes discovery,
+skipped paused consumers, stop requests that succeeded, and finally restart.
+Helper removal remains part of the backup task.
 
 Docker can automatically create a missing named volume during container
 creation, including with `volume-nocopy`. Cairn inspects first, but this cannot
@@ -137,6 +140,9 @@ Borg keys, security state and cache directories are mounted from the host,
 including explicit `BORG_KEYS_DIR`, `BORG_SECURITY_DIR`, and `BORG_CACHE_DIR`
 paths. All Cairn processes coordinating the same configuration must use the
 same persistent `XDG_STATE_HOME` (or home directory) and lock environment.
+Keep that path stable. Cairn needs read access to the writable ancestors of
+the resolved state directory so it can sync their directory entries. Ancestors
+that Cairn can traverse but cannot write do not need read access.
 Changing or unsetting that location can hide an existing intent. Non-Docker
 workflows without a configured state location retain their previous behavior,
 so they cannot discover markers left under a different environment.
@@ -149,8 +155,7 @@ keys directory and a trusted, pinned image to limit exposure.
 
 **Before downgrading or running an older Cairn CLI, resolve any retained records
 with the newer version.** Newer Cairn recognizes older per-workflow markers,
-but older manual workflow runs can miss newer per-helper records even when an
-older agent would detect them.
+but older versions can miss newer per-helper records or the stop ledger.
 
 An interrupted host or Docker failure can leave a helper running. Cairn fails
 closed rather than starting the same workflow or a replacement agent while an
@@ -159,10 +164,10 @@ other Cairn process is running the workflow. Use the same state environment as
 the affected run: the state directory is `XDG_STATE_HOME` if absolute, otherwise
 `$HOME/.local/state` (with an absolute `HOME`). Inspect its
 `cairn-helper-intents/` directory. Each helper has its own marker and clears it
-independently after Docker confirms removal. Older per-workflow markers are
-also recognized. Plain-text markers contain the generated helper name.
-For configured stop targets, a version 1 JSON marker records the helper name
-and lifecycle and the resolved container IDs and states. An
+independently after Docker confirms removal. Plain-text `.intent` markers contain
+the generated helper name. Older combined markers may also contain target
+records and still block the workflow. The `.stops` ledger is version 1 JSON
+and records IDs and states for Docker stop and restart requests. An
 inaccessible, empty or incomplete marker may not identify all affected
 containers. Never treat a partial name or ID as an identity.
 
@@ -170,20 +175,26 @@ States `stop_requested` and `restart_requested` mean the result is unknown,
 not that the action succeeded or failed. `stopped` means Cairn recorded a
 successful stop request, not proof that it caused the stop; `restarted` means
 it recorded a successful restart request.
-`initially_stopped` was not stopped by this run. `skipped` means an auto-stop
-candidate was paused or stopped on recheck and no stop was requested by Cairn.
+`not_stopped` means the stop command never started. Already stopped and paused
+containers are not recorded as stop requests.
 A crash between a Docker
 action and its durable record can leave even the preceding state stale. Check
 Docker and application state, including the actions of other actors, before
 deciding what to do. Cairn never replays a stale marker automatically.
 
-For a reliably identified helper, use `docker inspect` and remove that exact
-container with `docker rm -f NAME` if it exists. Only remove its marker after
-Docker confirms the helper is absent and all target containers have been
-investigated and safely restored as appropriate. If the marker cannot be read or the
-helper cannot be identified, keep the marker: investigate permissions, Cairn
-diagnostics and Docker's container list (`docker ps -a --no-trunc`) to establish
-what happened. A failed intent persistence occurs before helper creation for
-that attempt, but marker contents alone do not establish its history. If Docker
-cannot be contacted or absence cannot be established, do not remove the marker
-or restart the workflow. Keep unrelated markers and containers intact.
+Use the exact Docker Unix socket from the affected run for **every** Docker
+command during recovery. Set `socket` to that run's `DOCKER_HOST` value, or to
+`unix:///var/run/docker.sock` if it was unset or empty. Pass
+`docker --host "$socket"` explicitly; the shell's active Docker context can
+point elsewhere. Keep the records if you cannot verify the daemon's identity.
+
+Inspect a reliably identified helper with `docker --host "$socket" inspect NAME`.
+Remove that exact container with `docker --host "$socket" rm -f NAME` if it
+exists. Confirm all relevant helpers are gone before recovering stopped
+containers. Only remove records after their helper or targets have been
+investigated and safely recovered. If a marker cannot be read or the helper
+cannot be identified, keep the marker. Check permissions, Cairn diagnostics,
+and `docker --host "$socket" ps -a --no-trunc` to establish what happened.
+Marker contents alone do not establish what Docker did. If Docker cannot be
+contacted or absence cannot be established, do not remove the marker or restart
+the workflow. Keep unrelated markers and containers intact.

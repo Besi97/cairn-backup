@@ -94,11 +94,13 @@ func reportInterruption(ctx context.Context, stderr io.Writer, err error) int {
 	var secondary *borg.SecondaryError
 	var cleanup *workflow.CleanupError
 	var inspect *helperintent.InspectError
-	if errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup) {
+	inspectFailed := errors.As(err, &inspect)
+	if !inspectFailed && (errors.Is(err, borg.ErrProcessGroupNotStopped) || errors.As(err, &secondary) || errors.As(err, &cleanup)) {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
-	} else if errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) ||
-		errors.Is(err, helperintent.ErrPersistence) || errors.As(err, &inspect) {
-		fmt.Fprintln(stderr, "Error: Docker helper intent may require manual recovery. Check Docker and the helper intent records before rerunning.")
+	}
+	if errors.Is(err, helperintent.ErrRecoveryRequired) || errors.Is(err, helperintent.ErrUncertain) ||
+		errors.Is(err, helperintent.ErrPersistence) || inspectFailed {
+		fmt.Fprintln(stderr, "Docker work may require manual recovery. Check Docker and the records in cairn-helper-intents before rerunning.")
 	}
 	return 128 + int(cancellation.From(ctx))
 }

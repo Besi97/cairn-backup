@@ -161,13 +161,22 @@ func TestDockerVolumeTaskInspector(t *testing.T) {
 		"Helper cleanup is part of the task", "removal may fail or require manual recovery")
 }
 
+func withStopPreview(t *testing.T, m Model, source config.Task) {
+	t.Helper()
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
+	w := m.selected.Workflows["backup"]
+	source.Type = "docker_stop"
+	w.Stages = append([]config.Stage{{Tasks: []config.Task{source}}}, w.Stages...)
+	w.Finally = []config.Task{{Type: "docker_restart_stopped"}}
+	m.selected.Workflows["backup"] = w
+}
+
 func TestBindTaskDiscoveryAndConfirmation(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
 	w := m.selected.Workflows["backup"]
 	w.Stages[0].Tasks[0].Volume = ""
 	w.Stages[0].Tasks[0].BindSource = "/srv/application/data"
-	w.Stages[0].Tasks[0].AutoStop = true
-	m.selected.Workflows["backup"] = w
+	withStopPreview(t, m, config.Task{BindSource: "/srv/application/data"})
 	m.volumeDiscovery.source = func(ctx context.Context, name string) ([]volume.Consumer, error) {
 		if name != "/srv/application/data" {
 			t.Errorf("discovery source = %q", name)
@@ -199,27 +208,46 @@ func TestBindTaskDiscoveryAndConfirmation(t *testing.T) {
 	}
 }
 
-func TestDockerVolumeInspectorShowsDiscoveryAndCleanup(t *testing.T) {
+func TestDockerStopInspectorShowsDiscoveryAndCleanup(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
-	w := m.selected.Workflows["backup"]
-	w.Stages[0].Tasks[0].StopContainers = []string{"writer"}
-	m.selected.Workflows["backup"] = w
+	withStopPreview(t, m, config.Task{Volume: "app-data"})
 	m.refresh()
 	m, _ = press(m, tea.KeyEnter, 0)
 	m, _ = press(m, tea.KeyEnter, 0)
 	detail := m.taskDetail()
-	for _, want := range []string{"Container cleanup", "restart attempts during task cleanup", "Volume consumers", "not atomic"} {
+	for _, want := range []string{"Finally attempts to restart containers this run stopped", "helpers are confirmed gone", "Volume consumers", "not atomic"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("task detail missing %q: %s", want, detail)
 		}
 	}
 }
 
+func TestStopTrustBlocksConfirmationButAllowsVolumeInspection(t *testing.T) {
+	m := volumeModel(t, t.TempDir())
+	withStopPreview(t, m, config.Task{Volume: "app-data"})
+	t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "")
+	m.volumeDiscovery.source = func(_ context.Context, _ string) ([]volume.Consumer, error) {
+		return []volume.Consumer{{ID: "one", Name: "reader", State: "running"}}, nil
+	}
+	defer m.volumeDiscovery.close()
+	m, _ = press(m, tea.KeyEnter, 0)
+	m, cmd := press(m, 'v', 0)
+	if cmd == nil {
+		t.Fatal("trust opt-in should not prevent named-volume inspection")
+	}
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	contains(t, m, "reader")
+	m, cmd = press(m, 's', 0)
+	if cmd != nil || m.page != workflowPage || m.prepared != nil ||
+		!strings.Contains(m.status, "CAIRN_DOCKER_TRUST_SHARED_PATHS=1") {
+		t.Fatalf("missing prerequisite before confirmation: %q", m.status)
+	}
+}
+
 func TestAutoStopConfirmationDiscovery(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
-	w := m.selected.Workflows["backup"]
-	w.Stages[0].Tasks[0].AutoStop = true
-	m.selected.Workflows["backup"] = w
+	withStopPreview(t, m, config.Task{Volume: "app-data"})
 	m.volumeDiscovery.source = func(ctx context.Context, name string) ([]volume.Consumer, error) {
 		return []volume.Consumer{
 			{Name: "reader", ID: "one", State: "running", Mode: "read-only"},
@@ -258,9 +286,7 @@ func TestAutoStopConfirmationWaitsForPreview(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := volumeModel(t, t.TempDir())
-			w := m.selected.Workflows["backup"]
-			w.Stages[0].Tasks[0].AutoStop = true
-			m.selected.Workflows["backup"] = w
+			withStopPreview(t, m, config.Task{Volume: "app-data"})
 			started, release := make(chan struct{}), make(chan struct{})
 			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
 				close(started)
@@ -299,9 +325,7 @@ func TestAutoStopConfirmationWaitsForPreview(t *testing.T) {
 
 func TestAutoStopConfirmationCancelsDiscovery(t *testing.T) {
 	m := volumeModel(t, t.TempDir())
-	w := m.selected.Workflows["backup"]
-	w.Stages[0].Tasks[0].AutoStop = true
-	m.selected.Workflows["backup"] = w
+	withStopPreview(t, m, config.Task{Volume: "app-data"})
 	started, stopped := make(chan struct{}), make(chan struct{})
 	m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
 		close(started)
@@ -376,9 +400,7 @@ func TestAutoStopPreviewPreservesInspectorDiscovery(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := volumeModel(t, t.TempDir())
-			w := m.selected.Workflows["backup"]
-			w.Stages[0].Tasks[0].AutoStop = true
-			m.selected.Workflows["backup"] = w
+			withStopPreview(t, m, config.Task{Volume: "app-data"})
 			started := make(chan struct{})
 			calls := 0
 			m.volumeDiscovery.source = func(ctx context.Context, _ string) ([]volume.Consumer, error) {
@@ -457,9 +479,7 @@ func TestPreviewInterruptsInspectorWithoutInventingEmptyResult(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := volumeModel(t, t.TempDir())
-			w := m.selected.Workflows["backup"]
-			w.Stages[0].Tasks[0].AutoStop = true
-			m.selected.Workflows["backup"] = w
+			withStopPreview(t, m, config.Task{Volume: "app-data"})
 			inspectorStarted, inspectorCanceled := make(chan struct{}), make(chan struct{})
 			releaseInspector, previewStarted, releasePreview := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			calls := 0
@@ -779,7 +799,7 @@ exit 2
 			if strings.Contains(m.runs.message, helperRecoveryNotice) != tc.intent {
 				t.Fatalf("unexpected recovery guidance: %s", m.runs.message)
 			}
-			if strings.Contains(m.View().Content, "cairn-helper-intents") != tc.intent {
+			if strings.Contains(m.View().Content, "XDG_STATE_HOME") != tc.intent {
 				t.Fatalf("recovery guidance not rendered: %s", m.View().Content)
 			}
 			if tc.cancel {

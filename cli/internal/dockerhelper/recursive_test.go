@@ -72,19 +72,14 @@ func TestRecursiveRequirements(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer store.Close()
-			for _, auto := range []bool{false, true} {
-				spec := Spec{BindSource: dir, Image: "image", IntentStore: store, AutoStop: auto}
-				if !auto {
-					spec.StopContainers = []string{"app"}
-				}
-				var diagnostics bytes.Buffer
-				result, err, cleanup := RunWithCleanup(context.Background(), spec, &diagnostics)
-				if result.Outcome != borg.Failure || err == nil || !strings.Contains(err.Error(), recursiveRequirements) || cleanup != nil {
-					t.Fatalf("unsupported bind run: %+v %v %v", result, err, cleanup)
-				}
+			spec := Spec{BindSource: dir, Image: "image", IntentStore: store}
+			var diagnostics bytes.Buffer
+			result, err, cleanup := RunWithCleanup(context.Background(), spec, &diagnostics)
+			if result.Outcome != borg.Failure || err == nil || !strings.Contains(err.Error(), recursiveRequirements) || cleanup != nil {
+				t.Fatalf("unsupported bind run: %+v %v %v", result, err, cleanup)
 			}
 			calls, err := os.ReadFile(filepath.Join(dir, "calls"))
-			if err != nil || strings.Count(string(calls), "\n") != 2 || strings.Contains(string(calls), "stop") || strings.Contains(string(calls), "inspect") {
+			if err != nil || strings.Count(string(calls), "\n") != 1 || strings.Contains(string(calls), "stop") || strings.Contains(string(calls), "inspect") {
 				t.Fatalf("unsupported preflight contacted Docker beyond version: %s %v", calls, err)
 			}
 		})

@@ -13,7 +13,7 @@ import (
 	"github.com/Besi97/cairn-backup/cli/internal/helperintent"
 )
 
-func TestBindValidationBeforeStops(t *testing.T) {
+func TestBindValidationBeforeDocker(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "alias")
 	if err := os.Symlink(dir, link); err != nil {
@@ -36,33 +36,31 @@ func TestBindValidationBeforeStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.Close()
-	for _, auto := range []bool{false, true} {
-		for _, spec := range []Spec{
-			{Volume: "data", BindSource: dir},
-			{},
-			{BindSource: filepath.Join(dir, "missing")},
-			{BindSource: "relative"},
-			{BindSource: link},
-			{BindSource: file},
-			{BindSource: dir + "\ninvalid"},
-			{BindSource: dir + "\x00invalid"},
-			{BindSource: dir + ",invalid"},
-		} {
-			spec.AutoStop = auto
-			spec.IntentStore, spec.Image = store, "image"
-			spec.ConfigID, spec.Workflow = strings.Repeat("a", 64), "backup"
-			spec.Request = Request{Args: []string{"create"}, Dir: "/cairn-volume"}
-			if !auto {
-				spec.StopContainers = []string{"app"}
-			}
-			var out bytes.Buffer
-			result, err, cleanup := RunWithCleanup(context.Background(), spec, &out)
-			if result.Outcome != borg.Failure || err == nil || cleanup != nil || out.Len() != 0 {
-				t.Fatalf("invalid source: %+v %v %v %s", result, err, cleanup, &out)
-			}
-			if _, err := os.Stat(calls); !os.IsNotExist(err) {
-				t.Fatalf("Docker contacted before source validation: %v", err)
-			}
+	for _, spec := range []Spec{
+		{Volume: "data", BindSource: dir},
+		{},
+		{BindSource: filepath.Join(dir, "missing")},
+		{BindSource: "relative"},
+		{BindSource: link},
+		{BindSource: file},
+		{BindSource: dir + "\ninvalid"},
+		{BindSource: dir + "\x00invalid"},
+		{BindSource: dir + ",invalid"},
+	} {
+		spec.IntentStore, spec.Image = store, "image"
+		spec.ConfigID, spec.Workflow = strings.Repeat("a", 64), "backup"
+		spec.Request = Request{Args: []string{"create"}, Dir: "/cairn-volume"}
+		var out bytes.Buffer
+		result, err, cleanup := RunWithCleanup(context.Background(), spec, &out)
+		if result.Outcome != borg.Failure || err == nil || cleanup != nil || out.Len() != 0 {
+			t.Fatalf("invalid source: %+v %v %v %s", result, err, cleanup, &out)
+		}
+		stops := NewStops(store, spec.ConfigID, spec.Workflow)
+		if err := stops.Stop(context.Background(), StopSpec{Volume: spec.Volume, BindSource: spec.BindSource}, &out); err == nil {
+			t.Fatal("docker_stop accepted invalid source")
+		}
+		if _, err := os.Stat(calls); !os.IsNotExist(err) {
+			t.Fatalf("Docker contacted before source validation: %v", err)
 		}
 	}
 }

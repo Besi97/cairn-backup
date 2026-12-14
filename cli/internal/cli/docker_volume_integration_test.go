@@ -22,7 +22,7 @@ import (
 )
 
 func TestDockerTaskCleanupFailureHistory(t *testing.T) {
-	for _, mode := range []string{"restart", "remove", "remove-no-stops"} {
+	for _, mode := range []string{"restart", "clear", "remove", "remove-no-stops"} {
 		t.Run(mode, func(t *testing.T) {
 			base := t.TempDir()
 			t.Setenv("HOME", base)
@@ -34,12 +34,25 @@ func TestDockerTaskCleanupFailureHistory(t *testing.T) {
 			t.Setenv("CAIRN_DOCKER_TRUST_SHARED_PATHS", "1")
 			t.Setenv("PATH", base+":"+os.Getenv("PATH"))
 			t.Setenv("TEST_MODE", mode)
+			t.Setenv("TEST_STATE", filepath.Join(base, "state", "cairn-helper-intents"))
 			id := strings.Repeat("a", 64)
 			script := fmt.Sprintf(`#!/bin/sh
 case "$3" in
-  inspect) if [ "$6" = app ]; then echo '%s true'; else echo 'exited 0'; fi ;;
-  start) if [ "$4" = '%s' ] && [ "$TEST_MODE" = restart ]; then exit 1; fi; cat >/dev/null ;;
-  rm) case "$TEST_MODE" in remove|remove-no-stops) exit 1;; esac ;;
+  inspect) if [ "$4" = --type ]; then echo '%s true false'; else echo 'exited 0'; fi ;;
+  start)
+    if [ "$4" = '%s' ]; then
+      [ "$TEST_MODE" = restart ] && exit 1
+      echo "unexpected restart" >&2
+    fi
+    cat >/dev/null ;;
+  rm)
+    case "$TEST_MODE" in
+      remove|remove-no-stops) exit 1 ;;
+      clear)
+        for marker in "$TEST_STATE"/*.intent; do
+          rm "$marker" && mkdir "$marker" && touch "$marker/keep" || exit 3
+        done ;;
+    esac ;;
 esac
 exit 0
 `, id, id)
@@ -54,14 +67,17 @@ repositories:
   local: {location: ./repo}
 workflows:
   backup:
+    finally: [{type: docker_restart_stopped}]
     stages:
+      - tasks: [{type: docker_stop, containers: [app]}]
       - tasks:
-          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: test, stop_containers: [app]}
+          - {type: docker_volume_backup, repository: local, volume: data, image: cairn:test, archive_name: test}
       - tasks:
           - {type: command, program: /bin/true}
 `
 			if mode == "remove-no-stops" {
-				config = strings.Replace(config, ", stop_containers: [app]", "", 1)
+				config = strings.Replace(config, "    finally: [{type: docker_restart_stopped}]\n", "", 1)
+				config = strings.Replace(config, "      - tasks: [{type: docker_stop, containers: [app]}]\n", "", 1)
 			}
 			path := filepath.Join(base, "config.yaml")
 			if err := os.WriteFile(path, []byte(config), 0600); err != nil {
@@ -73,14 +89,28 @@ workflows:
 			if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout, &stderr, "test"); code == 0 {
 				t.Fatalf("cleanup failure reported as success: %s", &stderr)
 			}
+			if strings.Contains(stderr.String(), "unexpected restart") {
+				t.Fatalf("restart issued with outstanding helper marker: %s", &stderr)
+			}
 			store, err := history.OpenReadOnly()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer store.Close()
 			runs, err := store.List()
-			if err != nil || len(runs) != 1 || runs[0].Outcome != lifecycle.Failure || runs[0].TaskCleanupFailures != 1 ||
-				runs[0].Tasks.Success != 1 || runs[0].Tasks.Skipped != 1 || runs[0].Cleanup.Failure != 0 || runs[0].Partial {
+			wantOutcome := lifecycle.Failure
+			var successes, skipped, taskFailures, cleanupFailures, cleanupSkips uint64 = 2, 1, 1, 0, 1
+			switch mode {
+			case "restart":
+				wantOutcome, successes, skipped, taskFailures, cleanupFailures, cleanupSkips = lifecycle.Success, 3, 0, 0, 1, 0
+			case "remove-no-stops":
+				successes, cleanupSkips = 1, 0
+			case "clear":
+				cleanupFailures, cleanupSkips = 1, 0
+			}
+			if err != nil || len(runs) != 1 || runs[0].Outcome != wantOutcome || runs[0].TaskCleanupFailures != taskFailures ||
+				runs[0].Tasks.Success != successes || runs[0].Tasks.Skipped != skipped || runs[0].Cleanup.Failure != cleanupFailures ||
+				runs[0].Cleanup.Skipped != cleanupSkips || runs[0].Partial {
 				t.Fatalf("history %+v: %v, events %+v", runs, err, events)
 			}
 		})
@@ -129,7 +159,7 @@ workflows:
 	var stdout, stderr bytes.Buffer
 	code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &stdout,
 		cancelOnText{&stderr, "INSPECT-READY", func() { cancel(cancellation.Signal(syscall.SIGINT)) }}, "test")
-	if code != 130 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "remove helper intent") {
+	if code != 130 || !strings.Contains(stderr.String(), "Interrupted:") || !strings.Contains(stderr.String(), "remove Docker intent") {
 		t.Fatalf("code=%d stdout=%q stderr=%q", code, &stdout, &stderr)
 	}
 	stdout.Reset()
@@ -317,6 +347,14 @@ func TestParallelDockerBackups(t *testing.T) {
 				yaml += fmt.Sprintf("  %s: {location: %q, passphrase_file: %q}\n", key, b.repo, passphrase)
 			}
 			yaml += "workflows:\n  backup:\n    cron: '@daily'\n    stages:\n      - tasks:\n"
+			app := "cairn-220-app-" + suffix
+			appArgs := []string{"run", "-d", "--name", app, "--stop-timeout", "1"}
+			for i, b := range backups {
+				appArgs = append(appArgs, "--mount", fmt.Sprintf("type=volume,src=%s,dst=/data%d", b.volume, i))
+			}
+			appID := strings.TrimSpace(docker(append(appArgs, "alpine:3.22", "sleep", "3600")...))
+			t.Cleanup(func() { exec.Command(realDocker, "rm", "-f", app).Run() })
+			yaml += fmt.Sprintf("          - {type: docker_stop, containers: [%q]}\n      - tasks:\n", app)
 			for _, b := range backups {
 				yaml += fmt.Sprintf("          - {type: docker_volume_backup, repository: %s, volume: %q, image: %q, archive_name: test, lock_wait: 120}\n", b.key, b.volume, image)
 				for {
@@ -330,6 +368,7 @@ func TestParallelDockerBackups(t *testing.T) {
 					}
 				}
 			}
+			yaml += "    finally: [{type: docker_restart_stopped}]\n"
 			path := filepath.Join(base, "config.yaml")
 			write(path, yaml, 0600)
 			markerPaths := func() []string {
@@ -357,12 +396,33 @@ func TestParallelDockerBackups(t *testing.T) {
 			// Only one named helper's removal is intercepted; all other calls
 			// go to the real daemon. The name is selected once both are live.
 			failRemoval := filepath.Join(base, "fail-removal")
+			appCalls := filepath.Join(base, "app-calls")
+			helperNames := filepath.Join(base, "helper-names")
+			stopLedgers := func() []string {
+				files, err := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.stops"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return files
+			}
 			write(filepath.Join(base, "docker"), fmt.Sprintf(`#!/bin/sh
 if [ "$3" = rm ] && [ "$5" = "$(cat %q 2>/dev/null)" ]; then
     exit 1
 fi
+if [ "$4" = %q ]; then
+    case "$3" in
+        stop) echo stop >> %q ;;
+        start)
+            [ -s %q ] || exit 90
+            while read -r name; do
+                live=$(%q ps -aq --filter "name=^/$name$") || exit 90
+                [ -z "$live" ] || exit 90
+            done < %q
+            echo start >> %q ;;
+    esac
+fi
 exec %q "$@"
-`, failRemoval, realDocker), 0700)
+`, failRemoval, appID, appCalls, helperNames, realDocker, helperNames, appCalls, realDocker), 0700)
 			t.Setenv("PATH", base+":"+os.Getenv("PATH"))
 
 			runCtx, stop := context.WithCancelCause(ctx)
@@ -397,6 +457,11 @@ exec %q "$@"
 				}
 			}
 
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", app)); got != "false" || len(stopLedgers()) != 1 {
+				t.Fatalf("both helpers must run while the app is stopped and recorded: running=%s", got)
+			}
+			write(helperNames, strings.Join(helpers, "\n")+"\n", 0600)
+			wantCalls, wantRunning, wantLedgers := "stop\nstart\n", "true", 0
 			if scenario == "restore" {
 				for _, b := range backups {
 					write(filepath.Join(b.repo, "release"), "", 0600)
@@ -415,10 +480,12 @@ exec %q "$@"
 					}
 				}
 			} else {
+				wantCalls, wantRunning, wantLedgers = "stop\n", "false", 1
 				write(failRemoval, helpers[0], 0600)
 				stop(cancellation.Signal(syscall.SIGINT))
 				<-done
-				if code != 130 || !strings.Contains(diagnostics.String(), "remove Docker helper") {
+				if code != 130 || !strings.Contains(diagnostics.String(), "remove Docker helper") ||
+					strings.Count(diagnostics.String(), "Check Docker and the records in cairn-helper-intents") != 1 {
 					t.Fatalf("cancelled workflow exit %d: %s", code, &diagnostics)
 				}
 				if files := intentFiles(); len(markerPaths()) != 1 || files[helpers[0]] == "" {
@@ -439,6 +506,12 @@ exec %q "$@"
 					}
 				}
 				helpers = helpers[1:]
+			}
+			if calls, err := os.ReadFile(appCalls); err != nil || string(calls) != wantCalls {
+				t.Fatalf("app calls = %q (%v), want %q", calls, err, wantCalls)
+			}
+			if got := strings.TrimSpace(docker("inspect", "--format", "{{.State.Running}}", app)); got != wantRunning || len(stopLedgers()) != wantLedgers {
+				t.Fatalf("app running=%s, want %s; stop ledgers=%v", got, wantRunning, stopLedgers())
 			}
 			for _, name := range helpers {
 				if got := strings.TrimSpace(docker("ps", "-a", "--filter", "name=^/"+name+"$", "--format", "{{.Names}}")); got != "" {
@@ -568,7 +641,17 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 		t.Fatal(err)
 	}
 	docker("run", "--rm", "--user", uid, "--env", "HOME=/tmp", "--env", "BORG_PASSPHRASE=test secret", "--mount", mount, "--entrypoint", "borg", image, "init", "--encryption=repokey", "/repo")
-	config := fmt.Sprintf("version: 1\nrepositories:\n  local: {location: ./repo, passphrase_file: ./passphrase}\nworkflows:\n  backup:\n    stages:\n      - tasks:\n          - {type: docker_volume_backup, repository: local, %s: %q, image: %q, archive_name: test, stop_containers: [%q, %q, %q]}\n", selector, source, image, app, worker, stopped)
+	explicitStop := fmt.Sprintf("containers: [%q, %q, %q]", app, worker, stopped)
+	config := fmt.Sprintf(`version: 1
+repositories:
+  local: {location: ./repo, passphrase_file: ./passphrase}
+workflows:
+  backup:
+    finally: [{type: docker_restart_stopped}]
+    stages:
+      - tasks: [{type: docker_stop, %s}]
+      - tasks: [{type: docker_volume_backup, repository: local, %s: %q, image: %q, archive_name: test}]
+`, explicitStop, selector, source, image)
 	if bind {
 		config = strings.Replace(config, "location: ./repo, passphrase_file: ./passphrase", fmt.Sprintf("location: %q, passphrase_file: %q", repo, filepath.Join(base, passphraseName)), 1)
 	}
@@ -610,8 +693,12 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 		}
 	}
 	explicitConfig := config
+	// The second stop stage discovers overlapping consumers while the first
+	// stage's confirmed stops are still owned by the same run.
+	explicitConfig = strings.Replace(explicitConfig, "      - tasks: [{type: docker_volume_backup", fmt.Sprintf(
+		"      - tasks: [{type: docker_stop, %s: %q}]\n      - tasks: [{type: docker_volume_backup", selector, source), 1)
 	// Exercise auto-stop with both read-write and read-only consumers.
-	config = strings.Replace(config, fmt.Sprintf("stop_containers: [%q, %q, %q]", app, worker, stopped), "auto_stop: true", 1)
+	config = strings.Replace(config, explicitStop, fmt.Sprintf("%s: %q", selector, source), 1)
 	if err := os.WriteFile(path, []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -735,21 +822,19 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 			if err != nil {
 				continue
 			}
-			var record struct {
-				Helper string `json:"helper"`
-			}
-			if json.Unmarshal(raw, &record) != nil || record.Helper == "" {
+			name := strings.TrimSpace(string(raw))
+			if !strings.HasPrefix(name, "cairn-helper-") {
 				continue
 			}
 			// Read the helper's own procfs: docker top depends on host cgroup
 			// accounting that is not available in every nested test daemon.
-			top, err := exec.CommandContext(ctx, "docker", "exec", record.Helper, "python3", "-c",
+			top, err := exec.CommandContext(ctx, "docker", "exec", name, "python3", "-c",
 				"import glob; print('\\n'.join(open(p, 'rb').read().replace(b'\\0', b' ').decode(errors='replace') for p in glob.glob('/proc/[0-9]*/cmdline')))").CombinedOutput()
 			lastObservation = fmt.Sprintf("intent: %s; helper processes: %s (%v)", raw, top, err)
 			if err != nil || !strings.Contains(string(top), "borg") || !strings.Contains(string(top), "create") {
 				continue
 			}
-			helper = record.Helper
+			helper = name
 			if bind {
 				mounts := docker("inspect", "--format", "{{json .Mounts}}", helper)
 				var entries []struct {
@@ -847,18 +932,53 @@ func testDockerBackupRestore(t *testing.T, bind bool) {
 		t.Fatal(err)
 	}
 	appID := strings.TrimSpace(docker("inspect", "--format", "{{.Id}}", app))
+	workerID := strings.TrimSpace(docker("inspect", "--format", "{{.Id}}", worker))
 	bin := filepath.Join(base, "bin")
 	if err := os.Mkdir(bin, 0700); err != nil {
 		t.Fatal(err)
 	}
 	wrapper := fmt.Sprintf(`#!/bin/sh
 if [ "$TEST_DOCKER_MODE" = restart ] && [ "$3" = start ] && [ "$4" = '%s' ]; then exit 1; fi
+if [ "$TEST_DOCKER_MODE" = lose-stop-response ] && [ "$3" = stop ] && [ "$4" = '%s' ]; then
+    %q "$@" || exit 2
+    exit 1
+fi
 exec %q "$@"
-`, appID, realDocker)
+`, appID, workerID, realDocker, realDocker)
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(wrapper), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	if !bind {
+		t.Run("partial-stop", func(t *testing.T) {
+			state := filepath.Join(base, "partial-state")
+			t.Setenv("XDG_STATE_HOME", state)
+			t.Setenv("TEST_DOCKER_MODE", "lose-stop-response")
+			partial := strings.Replace(explicitConfig, "archive_name: test", "archive_name: partial-stop", 1)
+			if err := os.WriteFile(path, []byte(partial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out, diagnostics bytes.Buffer
+			if code := Run(ctx, []string{"workflow", "run", "backup", "--config", path}, &out, &diagnostics, "test"); code != 2 ||
+				!strings.Contains(diagnostics.String(), "stop container "+workerID) {
+				t.Fatalf("partial stop: code=%d diagnostics=%s", code, &diagnostics)
+			}
+			if got := docker("inspect", "--format", "{{.State.Running}}", app, worker, stopped); got != "true\nfalse\nfalse\n" {
+				t.Fatalf("only the confirmed stop should be restarted: %s", got)
+			}
+			assertPaused()
+			markers, err := filepath.Glob(filepath.Join(state, "cairn-helper-intents", "*.stops"))
+			if err != nil || len(markers) != 1 {
+				t.Fatalf("partial stop marker: %v %v", markers, err)
+			}
+			data, err := os.ReadFile(markers[0])
+			if err != nil || !bytes.Contains(data, []byte(`"id":"`+appID+`","state":"restarted"`)) ||
+				!bytes.Contains(data, []byte(`"id":"`+workerID+`","state":"stop_requested"`)) {
+				t.Fatalf("partial stop ledger: %s %v", data, err)
+			}
+			docker("start", worker)
+		})
+	}
 	t.Setenv("TEST_DOCKER_MODE", "restart")
 	if err := os.WriteFile(path, []byte(strings.Replace(config, "archive_name: test", "archive_name: restart-failure", 1)), 0600); err != nil {
 		t.Fatal(err)
@@ -874,7 +994,7 @@ exec %q "$@"
 			t.Fatalf("after restart failure: %s running = %s, want %s", tc.name, got, tc.state)
 		}
 	}
-	markers, err := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.intent"))
+	markers, err := filepath.Glob(filepath.Join(base, "state", "cairn-helper-intents", "*.stops"))
 	if err != nil || len(markers) != 1 {
 		t.Fatalf("restart failure marker: %v %v", markers, err)
 	}

@@ -44,9 +44,8 @@ func (v dockerVersion) recursiveReadOnly() bool {
 		v.Server.OS == "linux" && versionAtLeast(v.Server.KernelVersion, 5, 12)
 }
 
-// Check the selected daemon, not this process's kernel. This preflight avoids
-// known unsupported stops; the strict mount option remains authoritative at
-// helper start (version checks cannot establish runtime/kernel capability).
+// Check the selected daemon, not this process's kernel. The strict mount
+// option remains authoritative; versions cannot prove runtime support.
 func checkRecursiveReadOnly(ctx context.Context) error {
 	host := os.Getenv("DOCKER_HOST")
 	if host == "" {

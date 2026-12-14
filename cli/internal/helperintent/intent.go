@@ -1,4 +1,4 @@
-// Package helperintent records container work that cannot inherit Cairn locks.
+// Package helperintent records Docker work that cannot inherit Cairn locks.
 package helperintent
 
 import (
@@ -12,17 +12,19 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
-// ErrUncertain means a previous helper may still exist. An operator must
-// verify and remove it before removing the intent; it is never auto-recovered.
-var ErrUncertain = errors.New("helper intent already exists; manual recovery required")
+// ErrUncertain means Docker work from another operation may be outstanding.
+// Cairn never recovers a retained record automatically.
+var ErrUncertain = errors.New("Docker intent already exists; manual recovery required")
 
 // ErrRecoveryRequired marks an intent that may need operator recovery.
-var ErrRecoveryRequired = errors.New("helper intent may require manual recovery")
+var ErrRecoveryRequired = errors.New("Docker intent may require manual recovery")
 
-// ErrPersistence marks a possibly incomplete intent written before helper creation.
-var ErrPersistence = errors.New("helper intent persistence failed")
+// ErrPersistence marks an update whose durable state could not be confirmed.
+var ErrPersistence = errors.New("Docker intent persistence failed")
 
 // InspectError reports that intent state could not be inspected safely.
 type InspectError struct{ Err error }
@@ -118,10 +120,10 @@ func openExisting(state string, openState func(string) (*os.File, error)) (*Stor
 
 // Open creates or opens a private directory under an absolute state directory.
 func Open(state string) (*Store, error) {
-	return open(state, os.MkdirAll, os.Open)
+	return open(state, os.MkdirAll, os.Open, (*os.File).Sync)
 }
 
-func open(state string, mkdirAll func(string, os.FileMode) error, openState func(string) (*os.File, error)) (*Store, error) {
+func open(state string, mkdirAll func(string, os.FileMode) error, openState func(string) (*os.File, error), syncDir func(*os.File) error) (*Store, error) {
 	if !filepath.IsAbs(state) {
 		return nil, errors.New("helper state directory must be absolute")
 	}
@@ -139,6 +141,9 @@ func open(state string, mkdirAll func(string, os.FileMode) error, openState func
 	}
 	if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
 		return nil, &InspectError{Err: errors.New("helper state parent must be user-owned and not group/world writable")}
+	}
+	if err := syncStateAncestors(state, syncDir); err != nil {
+		return nil, &InspectError{Err: err}
 	}
 	if err := syscall.Mkdirat(int(base.Fd()), "cairn-helper-intents", 0700); err != nil && !errors.Is(err, syscall.EEXIST) {
 		return nil, stateAccessError(err)
@@ -158,11 +163,41 @@ func open(state string, mkdirAll func(string, os.FileMode) error, openState func
 		return nil, &InspectError{Err: errors.New("helper intent directory must be user-owned with mode 0700")}
 	}
 	// Make creation of the directory durable before any helper is launched.
-	if err := base.Sync(); err != nil {
+	if err := syncDir(base); err != nil {
 		dir.Close()
 		return nil, &InspectError{Err: err}
 	}
 	return &Store{dir: dir}, nil
+}
+
+func syncStateAncestors(state string, syncDir func(*os.File) error) error {
+	resolved, err := filepath.EvalSymlinks(state)
+	if err != nil {
+		return fmt.Errorf("resolve helper state directory: %w", err)
+	}
+	// A path that already exists may have just been created by another opener
+	// that has not synced it yet. Sync each parent Cairn could have written.
+	for child := resolved; child != "/"; {
+		parent := filepath.Dir(child)
+		child = parent
+		err := unix.Faccessat(unix.AT_FDCWD, parent, unix.W_OK, unix.AT_EACCESS)
+		if errors.Is(err, unix.EACCES) || errors.Is(err, unix.EROFS) {
+			continue // No Cairn-created entry here; allow search-only ancestors.
+		}
+		if err != nil {
+			return fmt.Errorf("check writable helper state ancestor %q: %w", parent, err)
+		}
+		dir, err := os.Open(parent)
+		if err != nil {
+			return fmt.Errorf("open writable helper state ancestor for sync: %w", err)
+		}
+		err = syncDir(dir)
+		dir.Close()
+		if err != nil {
+			return fmt.Errorf("sync helper state ancestor %q: %w", parent, err)
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.dir.Close() }
@@ -193,19 +228,29 @@ func (s *Store) CheckWorkflow(configID, workflow string) error {
 	if err != nil {
 		return err
 	}
-	return s.check(configID, key)
+	return s.check(configID, key, true)
 }
 
-// CheckConfig fails closed if any helper for this configuration remains
-// uncertain. Call while holding the agent lock, before dispatching work.
+// CheckHelpers checks only helper markers, including legacy combined markers.
+// Use after all workflow tasks have returned, before restarting stopped targets.
+func (s *Store) CheckHelpers(configID, workflow string) error {
+	key, err := workflowKey(configID, workflow)
+	if err != nil {
+		return err
+	}
+	return s.check(configID, key, false)
+}
+
+// CheckConfig fails closed if any Docker record for this configuration remains.
+// Call while holding the agent lock, before dispatching work.
 func (s *Store) CheckConfig(configID string) error {
 	if !isDigest(configID) {
 		return errors.New("invalid config digest")
 	}
-	return s.check(configID, "")
+	return s.check(configID, "", true)
 }
 
-func (s *Store) check(configID, key string) error {
+func (s *Store) check(configID, key string, includeStops bool) error {
 	// Open a fresh directory descriptor; ReadDir advances a file offset.
 	fd, err := syscall.Openat(int(s.dir.Fd()), ".", syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
 	if err != nil {
@@ -219,6 +264,11 @@ func (s *Store) check(configID, key string) error {
 	}
 	for _, name := range names {
 		stem, ok := strings.CutSuffix(name, ".intent")
+		isStop := false
+		if !ok && includeStops {
+			stem, isStop = strings.CutSuffix(name, ".stops")
+			ok = isStop
+		}
 		if !ok {
 			continue
 		}
@@ -227,7 +277,7 @@ func (s *Store) check(configID, key string) error {
 			continue
 		}
 		workflow, helper, perHelper := strings.Cut(markerKey, "-")
-		if !isDigest(workflow) || key != "" && key != workflow || perHelper && !isDigest(helper) {
+		if !isDigest(workflow) || key != "" && key != workflow || perHelper && (isStop || !isDigest(helper)) {
 			continue
 		}
 		// Legacy markers have no helper digest. Both forms block even if
@@ -266,28 +316,46 @@ func (s *Store) Begin(configID, workflow, helper string) (*Intent, error) {
 	}
 	digest := sha256.Sum256([]byte(helper))
 	name := configID + "-" + key + "-" + hex.EncodeToString(digest[:]) + ".intent"
+	return s.begin(name, []byte(helper))
+}
+
+// BeginStops reserves a ledger for this run, before its first stop request.
+// It never opens or overwrites a previous run's ledger.
+func (s *Store) BeginStops(configID, workflow string, targets []Target) (*Intent, error) {
+	key, err := workflowKey(configID, workflow)
+	if err != nil {
+		return nil, err
+	}
+	data, err := stopRecord(targets)
+	if err != nil {
+		return nil, err
+	}
+	return s.begin(configID+"-"+key+".stops", data)
+}
+
+func (s *Store) begin(name string, data []byte) (*Intent, error) {
 	fd, err := syscall.Openat(int(s.dir.Fd()), name, syscall.O_WRONLY|syscall.O_CREAT|syscall.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if errors.Is(err, syscall.EEXIST) {
 		return nil, ErrUncertain
 	}
 	if err != nil {
-		return nil, fmt.Errorf("create helper intent: %w", err)
+		return nil, fmt.Errorf("create Docker intent: %w", err)
 	}
 	file := os.NewFile(uintptr(fd), name)
-	if err := persist(file, s.dir, helper); err != nil {
+	if err := persist(file, s.dir, data); err != nil {
 		return nil, err
 	}
 	return &Intent{store: s, name: name}, nil
 }
 
-func persist(file, dir *os.File, helper string) error {
-	_, writeErr := fmt.Fprintln(file, helper)
+func persist(file, dir *os.File, data []byte) error {
+	_, writeErr := file.Write(append(data, '\n'))
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	dirErr := dir.Sync()
 	if err := errors.Join(writeErr, syncErr, closeErr, dirErr); err != nil {
 		// Preserve even an incomplete marker: uncertainty must fail closed.
-		return errors.Join(ErrRecoveryRequired, ErrPersistence, fmt.Errorf("persist helper intent (manual recovery required): %w", err))
+		return errors.Join(ErrRecoveryRequired, ErrPersistence, fmt.Errorf("persist Docker intent: %w", err))
 	}
 	return nil
 }
@@ -298,24 +366,22 @@ type Intent struct {
 	name  string
 }
 
-// Record is an operator-readable snapshot. A requested action is deliberately
-// not proof of its result; interrupted actions always require investigation.
-type Record struct {
-	Version     int      `json:"version"`
-	Helper      string   `json:"helper"`
-	HelperState string   `json:"helper_state"`
-	Targets     []Target `json:"targets"`
-}
-
 type Target struct {
 	ID    string `json:"id"`
 	State string `json:"state"`
 }
 
-// WriteRecord replaces the marker atomically and durably. If interrupted, the
+func stopRecord(targets []Target) ([]byte, error) {
+	return json.Marshal(struct {
+		Version int      `json:"version"`
+		Targets []Target `json:"targets"`
+	}{1, targets})
+}
+
+// WriteStops replaces the ledger atomically and durably. If interrupted, the
 // old or new marker remains; neither is interpreted as an instruction to replay.
-func (i *Intent) WriteRecord(record Record) error {
-	data, err := json.Marshal(record)
+func (i *Intent) WriteStops(targets []Target) error {
+	data, err := stopRecord(targets)
 	if err != nil {
 		return err
 	}
@@ -345,15 +411,13 @@ func (i *Intent) WriteRecord(record Record) error {
 	return nil
 }
 
-// Clear is only safe once the helper is confirmed absent or creation was never
-// issued, while the workflow lock remains held. If the record also tracks
-// container stops, all required restarts must be confirmed first.
+// Clear requires confirmed cleanup while the workflow lock remains held.
 func (i *Intent) Clear() error {
 	if err := syscall.Unlinkat(int(i.store.dir.Fd()), i.name); err != nil {
-		return errors.Join(ErrRecoveryRequired, fmt.Errorf("remove helper intent: %w", err))
+		return errors.Join(ErrRecoveryRequired, fmt.Errorf("remove Docker intent: %w", err))
 	}
 	if err := i.store.dir.Sync(); err != nil {
-		return errors.Join(ErrRecoveryRequired, fmt.Errorf("sync helper intent removal: %w", err))
+		return errors.Join(ErrPersistence, ErrRecoveryRequired, fmt.Errorf("sync Docker intent removal: %w", err))
 	}
 	return nil
 }
